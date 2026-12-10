@@ -24,7 +24,7 @@ export function AdminSwitch({
     className?: string;
     "aria-label"?: string;
 }) {
-    return <AntSwitch {...props} size={size === "sm" ? "small" : "default"} className={cn("admin-switch", className)} onChange={(checked) => props.onChange?.(checked)} />;
+    return <AntSwitch {...props} aria-busy={props.loading || undefined} size={size === "sm" ? "small" : "default"} className={cn("admin-switch", className)} />;
 }
 
 export function Switch(props: Parameters<typeof AdminSwitch>[0]) {
@@ -80,7 +80,7 @@ export function Checkbox(props: Parameters<typeof AdminCheckbox>[0]) {
     return <AdminCheckbox {...props} />;
 }
 
-export function AdminTooltip({ title, placement = "top", delay = 80, children }: { title?: ReactNode; placement?: "top" | "right" | "bottom" | "left"; delay?: number; children: ReactNode }) {
+export function AdminTooltip({ title, placement = "top", delay = 500, children }: { title?: ReactNode; placement?: "top" | "right" | "bottom" | "left"; delay?: number; children: ReactNode }) {
     if (!title) return <>{children}</>;
     return (
         <AntTooltip title={title} placement={placement} mouseEnterDelay={delay / 1000}>

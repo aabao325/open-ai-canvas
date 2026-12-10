@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"infinite-canvas/backend/internal/model"
-	"infinite-canvas/backend/internal/repository"
+	"yingce/backend/internal/model"
+	"yingce/backend/internal/repository"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -21,6 +21,9 @@ func newResourceFallbackTestService(t *testing.T) (*Service, *gorm.DB) {
 	}
 	if err := db.AutoMigrate(
 		&model.Resource{},
+		&model.UploadReservation{},
+		&model.UserStorageGrant{},
+		&model.UserStorageState{},
 		&model.UserOSSSetting{},
 		&model.SystemSetting{},
 		&model.StorageLocation{},
@@ -96,6 +99,10 @@ func TestStoreResourceLocalPathUnaffectedByOSS(t *testing.T) {
 
 func seedOSSEnabled(t *testing.T, db *gorm.DB, userID string, endpoint string) {
 	t.Helper()
+	platform := model.SystemSetting{Key: ossSettingKey, ValueJSON: `{"allowUserS3":true}`}
+	if err := db.Create(&platform).Error; err != nil {
+		t.Fatal(err)
+	}
 	setting := model.UserOSSSetting{
 		ID:        newID(),
 		UserID:    userID,

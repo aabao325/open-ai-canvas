@@ -5,23 +5,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"infinite-canvas/backend/internal/kernel"
 	"strings"
 	"time"
+	"yingce/backend/internal/kernel"
 
-	"infinite-canvas/backend/internal/model"
+	"yingce/backend/internal/model"
 )
 
-const runtimePolicySettingKey = "runtime_policy"
+const runtimePolicySettingKey = model.RuntimePolicySettingKey
 
 const (
-	maxRuntimeUploadMB       int64 = 999
-	maxRuntimeStorageGB      int64 = 999
-	maxRuntimeDataMB         int64 = 999_999
-	maxRuntimeCount          int64 = 999_999_999
-	maxRuntimeRate                 = 999_999
-	maxRuntimeConcurrency          = 999
-	maxRuntimeTimeoutMinutes       = 9_999
+	maxRuntimeUploadMB        int64 = 999
+	maxRuntimeStorageGB       int64 = 999
+	maxRuntimeDataMB          int64 = 999_999
+	maxRuntimeCount           int64 = 999_999_999
+	maxRuntimeRate                  = 999_999
+	maxRuntimeConcurrency           = 999
+	maxRuntimeTimeoutMinutes        = 9_999
+	defaultWorkerConcurrency        = 8
+	defaultChannelConcurrency       = 8
 )
 
 // 画布 Agent 单步的输出上限与执行时限。上限是"每次模型调用"的边界（思考 + 正文 + 工具参数），
@@ -34,6 +36,9 @@ const (
 	MinRuntimeAgentStepTimeoutSeconds   = 30
 	MaxRuntimeAgentStepTimeoutSeconds   = 3_600
 	DefaultRuntimeAgentStepTimeout      = 0
+	MinRuntimeAgentSessions             = 1
+	MaxRuntimeAgentSessions             = 64
+	DefaultRuntimeAgentSessions         = 8
 )
 
 // agentStepMaxOutputTokensDefault 读取部署级覆盖并按同一套范围夹取；环境变量无法表达"不限制"（0），
@@ -52,6 +57,7 @@ func agentStepTimeoutSecondsDefault() int {
 }
 
 type RuntimeResourcePolicy struct {
+	model.AgentHistoryQuota
 	ResourceUploadMB        int64 `json:"resourceUploadMB"`
 	GeneratedFileMB         int64 `json:"generatedFileMB"`
 	DailyUploadMB           int64 `json:"dailyUploadMB"`
@@ -63,6 +69,14 @@ type RuntimeResourcePolicy struct {
 	TaskCount               int64 `json:"taskCount"`
 	APICallLogCount         int64 `json:"apiCallLogCount"`
 	RecycleBinRetentionDays int   `json:"recycleBinRetentionDays"`
+}
+
+type RuntimeStoragePolicy struct {
+	TransferTimeoutSeconds      int   `json:"transferTimeoutSeconds"`
+	AccessURLTTLSeconds         int   `json:"accessURLTTLSeconds"`
+	ProviderAccessURLTTLSeconds int   `json:"providerAccessURLTTLSeconds"`
+	NonSeekableBufferMB         int64 `json:"nonSeekableBufferMB"`
+	ErrorBodyKB                 int64 `json:"errorBodyKB"`
 }
 
 type RuntimeTaskPolicy struct {
@@ -80,6 +94,10 @@ type RuntimeTaskPolicy struct {
 	AgentStepMaxOutputTokens int `json:"agentStepMaxOutputTokens"`
 	// AgentStepTimeoutSeconds 是画布 Agent 单步模型调用的秒级墙钟；0 表示沿用文本任务超时。
 	AgentStepTimeoutSeconds int `json:"agentStepTimeoutSeconds"`
+	// AgentMaxSessions 是同时进行中的画布 Agent 轮次上限。审批等待不占用名额。
+	AgentMaxSessions int `json:"agentMaxSessions"`
+	// AgentMaxRunsPerUser also bounds queued and approval-waiting root runs.
+	AgentMaxRunsPerUser int `json:"agentMaxRunsPerUser"`
 }
 
 type RuntimeRequestPolicy struct {
@@ -106,6 +124,7 @@ type RuntimeRequestPolicy struct {
 
 type RuntimePolicySetting struct {
 	Resource RuntimeResourcePolicy `json:"resource"`
+	Storage  RuntimeStoragePolicy  `json:"storage"`
 	Task     RuntimeTaskPolicy     `json:"task"`
 	Request  RuntimeRequestPolicy  `json:"request"`
 }
@@ -121,6 +140,7 @@ type PublicRuntimePolicySetting struct {
 type PublicRuntimeLimits struct {
 	ActiveTaskLimit         int   `json:"activeTaskLimit"`
 	ResourceUploadMB        int64 `json:"resourceUploadMB"`
+	StoredFileGB            int64 `json:"storedFileGB"`
 	RecycleBinRetentionDays int   `json:"recycleBinRetentionDays"`
 }
 
@@ -131,6 +151,7 @@ type PublicRuntimeLimits struct {
 func DefaultRuntimePolicy() RuntimePolicySetting {
 	return RuntimePolicySetting{
 		Resource: RuntimeResourcePolicy{
+			AgentHistoryQuota:       model.AgentHistoryQuota{AgentHistoryMB: model.DefaultAgentHistoryMB, AgentHistoryGlobalMB: model.DefaultAgentHistoryGlobalMB},
 			ResourceUploadMB:        50,
 			GeneratedFileMB:         64,
 			DailyUploadMB:           2048,
@@ -143,8 +164,15 @@ func DefaultRuntimePolicy() RuntimePolicySetting {
 			APICallLogCount:         100_000,
 			RecycleBinRetentionDays: 30,
 		},
+		Storage: RuntimeStoragePolicy{
+			TransferTimeoutSeconds:      120,
+			AccessURLTTLSeconds:         14_400,
+			ProviderAccessURLTTLSeconds: 14_400,
+			NonSeekableBufferMB:         64,
+			ErrorBodyKB:                 1,
+		},
 		Task: RuntimeTaskPolicy{
-			WorkerConcurrency:        effectiveChannelConcurrencyLimit(envInt("CANVAS_WORKER_CONCURRENCY", TaskWorkerConcurrency)),
+			WorkerConcurrency:        defaultWorkerConcurrencyLimit(),
 			ChannelConcurrency:       defaultChannelConcurrencyLimit(),
 			ActiveTaskLimit:          5,
 			ImageTimeoutMinutes:      8,
@@ -155,6 +183,8 @@ func DefaultRuntimePolicy() RuntimePolicySetting {
 			DefaultTimeoutMinutes:    10,
 			AgentStepMaxOutputTokens: agentStepMaxOutputTokensDefault(),
 			AgentStepTimeoutSeconds:  agentStepTimeoutSecondsDefault(),
+			AgentMaxSessions:         DefaultRuntimeAgentSessions,
+			AgentMaxRunsPerUser:      5,
 		},
 		Request: RuntimeRequestPolicy{
 			TaskCreatePerMinute:        30,
@@ -183,7 +213,8 @@ func DefaultRuntimePolicy() RuntimePolicySetting {
 func selfUseRuntimePolicy() RuntimePolicySetting {
 	value := DefaultRuntimePolicy()
 	value.Resource = RuntimeResourcePolicy{
-		ResourceUploadMB: maxRuntimeUploadMB, GeneratedFileMB: maxRuntimeUploadMB,
+		AgentHistoryQuota: model.AgentHistoryQuota{AgentHistoryMB: model.MaxAgentHistoryMB, AgentHistoryGlobalMB: model.MaxAgentHistoryGlobalMB},
+		ResourceUploadMB:  maxRuntimeUploadMB, GeneratedFileMB: maxRuntimeUploadMB,
 		DailyUploadMB: maxRuntimeDataMB, StoredFileGB: maxRuntimeStorageGB, StructuredDataMB: maxRuntimeDataMB,
 		TaskDataGB: maxRuntimeStorageGB, AssetCount: maxRuntimeCount, CanvasCount: maxRuntimeCount,
 		TaskCount: maxRuntimeCount, APICallLogCount: maxRuntimeCount,
@@ -195,6 +226,8 @@ func selfUseRuntimePolicy() RuntimePolicySetting {
 		AudioTimeoutMinutes: maxRuntimeTimeoutMinutes, VideoTimeoutMinutes: maxRuntimeTimeoutMinutes,
 		StoryboardTimeoutMinutes: maxRuntimeTimeoutMinutes, DefaultTimeoutMinutes: maxRuntimeTimeoutMinutes,
 		AgentStepMaxOutputTokens: MaxRuntimeAgentStepOutputTokens, AgentStepTimeoutSeconds: MaxRuntimeAgentStepTimeoutSeconds,
+		AgentMaxSessions:    MaxRuntimeAgentSessions,
+		AgentMaxRunsPerUser: MaxRuntimeAgentSessions,
 	}
 	value.Request = RuntimeRequestPolicy{
 		TaskCreatePerMinute:     maxRuntimeRate,
@@ -249,6 +282,7 @@ func (s *Service) PublicRuntimeLimits() (*PublicRuntimeLimits, error) {
 	}
 	return &PublicRuntimeLimits{
 		ActiveTaskLimit: policy.Task.ActiveTaskLimit, ResourceUploadMB: policy.Resource.ResourceUploadMB,
+		StoredFileGB:            policy.Resource.StoredFileGB,
 		RecycleBinRetentionDays: policy.Resource.RecycleBinRetentionDays,
 	}, nil
 }
@@ -337,9 +371,11 @@ func (s *Service) readRuntimePolicy() (*model.SystemSetting, RuntimePolicySettin
 		return nil, value, validateRuntimePolicy(value)
 	}
 	value := DefaultRuntimePolicy()
+	value.Resource.AgentHistoryGlobalMB = 0
 	if strings.TrimSpace(setting.ValueJSON) == "" || json.Unmarshal([]byte(setting.ValueJSON), &value) != nil {
 		return nil, RuntimePolicySetting{}, errors.New("资源与请求策略配置格式无效")
 	}
+	value.Resource.AgentHistoryGlobalMB = value.Resource.EffectiveGlobalMB()
 	if err := validateRuntimePolicy(value); err != nil {
 		return nil, RuntimePolicySetting{}, err
 	}
@@ -348,6 +384,17 @@ func (s *Service) readRuntimePolicy() (*model.SystemSetting, RuntimePolicySettin
 
 func validateRuntimePolicy(value RuntimePolicySetting) error {
 	resource := value.Resource
+	if _, err := resource.AgentHistoryQuota.LimitBytes(); err != nil {
+		return kernel.BadAuthRequest(err.Error())
+	}
+	globalHistoryBytes, err := resource.AgentHistoryQuota.GlobalLimitBytes()
+	if err != nil {
+		return kernel.BadAuthRequest(err.Error())
+	}
+	accountHistoryBytes, _ := resource.AgentHistoryQuota.LimitBytes()
+	if globalHistoryBytes < accountHistoryBytes {
+		return kernel.BadAuthRequest("平台 Agent 热历史容量不能小于每账号 Agent 历史容量")
+	}
 	for label, item := range map[string]int64{
 		"普通资源单文件": resource.ResourceUploadMB,
 		"单个生成资源":  resource.GeneratedFileMB,
@@ -380,6 +427,22 @@ func validateRuntimePolicy(value RuntimePolicySetting) error {
 	if resource.RecycleBinRetentionDays < 0 || resource.RecycleBinRetentionDays > 365 {
 		return kernel.BadAuthRequest("回收站保留天数必须是 0-365 的整数 (0 表示不自动清理)")
 	}
+	storage := value.Storage
+	if storage.TransferTimeoutSeconds < 10 || storage.TransferTimeoutSeconds > 3_600 {
+		return kernel.BadAuthRequest("对象存储传输超时必须是 10-3600 秒的整数")
+	}
+	if storage.AccessURLTTLSeconds < 60 || storage.AccessURLTTLSeconds > 2_592_000 {
+		return kernel.BadAuthRequest("对象存储访问地址有效期必须是 60-2592000 秒的整数")
+	}
+	if storage.ProviderAccessURLTTLSeconds < 300 || storage.ProviderAccessURLTTLSeconds > 86_400 {
+		return kernel.BadAuthRequest("模型输入资源地址有效期必须是 300-86400 秒的整数")
+	}
+	if storage.NonSeekableBufferMB < 1 || storage.NonSeekableBufferMB > maxRuntimeUploadMB {
+		return kernel.BadAuthRequest(fmt.Sprintf("对象存储非可寻址上传缓冲必须是 1-%d MB 的整数", maxRuntimeUploadMB))
+	}
+	if storage.ErrorBodyKB < 1 || storage.ErrorBodyKB > 1024 {
+		return kernel.BadAuthRequest("对象存储错误响应保留必须是 1-1024 KB 的整数")
+	}
 	task := value.Task
 	for label, item := range map[string]int{
 		"Worker 并发数": task.WorkerConcurrency, "全局渠道并发数": task.ChannelConcurrency, "活动任务上限": task.ActiveTaskLimit,
@@ -402,6 +465,12 @@ func validateRuntimePolicy(value RuntimePolicySetting) error {
 	}
 	if task.AgentStepTimeoutSeconds != 0 && (task.AgentStepTimeoutSeconds < MinRuntimeAgentStepTimeoutSeconds || task.AgentStepTimeoutSeconds > MaxRuntimeAgentStepTimeoutSeconds) {
 		return kernel.BadAuthRequest(fmt.Sprintf("Agent 单步超时必须是 0 或 %d-%d 秒的整数 (0 表示沿用文本任务超时)", MinRuntimeAgentStepTimeoutSeconds, MaxRuntimeAgentStepTimeoutSeconds))
+	}
+	if task.AgentMaxSessions < MinRuntimeAgentSessions || task.AgentMaxSessions > MaxRuntimeAgentSessions {
+		return kernel.BadAuthRequest(fmt.Sprintf("Agent 同时对话上限必须是 %d-%d 的整数", MinRuntimeAgentSessions, MaxRuntimeAgentSessions))
+	}
+	if task.AgentMaxRunsPerUser < 1 || task.AgentMaxRunsPerUser > MaxRuntimeAgentSessions {
+		return kernel.BadAuthRequest("每用户进行中的 Agent 对话数量必须在 1 到 64 之间")
 	}
 	request := value.Request
 	for label, item := range map[string]int{

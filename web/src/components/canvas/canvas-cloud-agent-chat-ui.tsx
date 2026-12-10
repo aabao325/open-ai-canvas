@@ -1,67 +1,47 @@
 import { agentCanvasActions, agentCanvasActionLabel } from "@/lib/canvas/agent-canvas-actions";
 import { Button } from "antd";
-import { Tooltip } from "@/components/ui/base/tooltip";
-import {
-    useCallback,
-    useEffect,
-    useId,
-    useMemo,
-    useRef,
-    useState,
-    type ClipboardEvent as ReactClipboardEvent,
-    type CSSProperties,
-    type KeyboardEvent as ReactKeyboardEvent,
-    type PointerEvent as ReactPointerEvent,
-    type ReactNode,
-    type SyntheticEvent,
-} from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode, type SyntheticEvent } from "react";
 
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import {
-    ArrowLeft,
-    ArrowUp,
-    AtSign,
-    Bookmark,
-    CheckCircle2,
-    ChevronDown,
-    ChevronUp,
-    CircleAlert,
-    CircleDot,
-    Clapperboard,
-    Eye,
-    HelpCircle,
-    ImagePlus,
-    Layers3,
-    List,
-    ListChecks,
-    LoaderCircle,
-    Palette,
-    Pencil,
-    Plus,
-    RotateCcw,
-    Shapes,
-    Share2,
-    ShoppingBag,
-    Sparkles,
-    Square,
-    Wrench,
-    X,
-    XCircle,
-} from "lucide-react";
+import { motion, useReducedMotion } from "motion/react";
+import { Check, CheckCircle2, ChevronDown, ChevronUp, CircleAlert, CircleDot, Copy, CornerUpLeft, HelpCircle, ListChecks, LoaderCircle, RotateCcw, Undo2, XCircle, Blocks, FoldVertical, Info } from "lucide-react";
+import { agentCopyText } from "@/lib/canvas/agent-composer-attachments";
+import type { CloudAgentInterjectionState } from "@/services/cloud-agent-conversations";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { AIMessageMarkdown } from "@/components/ai/ai-message-markdown";
-import { WorkingGlow } from "@/components/ai/working-indicator";
-import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
+import { AgentMemoryUpdateCard, AgentSkillSuggestionCard } from "./canvas-cloud-agent-memory-cards";
+import { AgentReplyOptionCards } from "./canvas-agent-reply-options";
+import { extractAgentReplyOptions, type AgentReplyOptions } from "@/lib/canvas/agent-reply-options";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import type { Components } from "streamdown";
-import type { Skill, SkillPreset } from "@/services/api/skills";
-import { buildSkillMentionReferences } from "@/services/skill-runtime";
-import { agentToolCategory, agentToolCategoryLabel, agentToolErrorClassLabel, agentToolName, agentToolRetryLabel, agentToolStatus, friendlyAgentToolSummary, type AgentToolCategory } from "@/lib/canvas/agent-tool-presentation";
+import {
+    agentPageReceiptTools,
+    agentToolCategory,
+    agentToolCategoryLabel,
+    agentToolErrorClassLabel,
+    agentToolName,
+    agentToolRetryLabel,
+    agentToolStatus,
+    friendlyAgentToolSummary,
+    humanizeAgentText,
+    isAgentCanvasReadTool,
+    type AgentToolCategory,
+} from "@/lib/canvas/agent-tool-presentation";
+import { AgentChevronGlyph, AgentThinkGlyph, agentActivityGlyph } from "./agent-activity-icons";
 import { agentOperationCategory, agentOperationFailed, agentOperationSegmentLabel } from "@/lib/canvas/agent-operation-feed";
 import { agentToolRetry, type AgentToolRetryAttempt } from "@/lib/canvas/agent-tool-retry";
+import { AgentPageTrail, AgentStatusCard, parseAgentStatusCard } from "./agent-page-trail";
+import { agentErrorContent } from "@/lib/canvas/agent-error-presentation";
+import { agentCanvasUndoKey, agentCanvasUndoTarget, type AgentCanvasUndoState, type AgentCanvasUndoTarget } from "@/lib/canvas/agent-canvas-undo";
+import type { CloudAgentMediaBatchProgress } from "@/lib/canvas/cloud-agent-media-batch";
+import { AgentImagePreview } from "./canvas-cloud-agent-composer";
 
-export type CloudAgentChatAttachment = { id: string; name: string; url: string };
+// 输入区已拆到 canvas-cloud-agent-composer.tsx；附件类型与引用转换在 canvas-cloud-agent-attachments.ts。
+// 这里保留再导出，既有 import 路径保持可用。
+import { agentAttachmentReferences, type CloudAgentChatAttachment } from "./canvas-cloud-agent-attachments";
+export { agentAttachmentReferences, type CloudAgentChatAttachment } from "./canvas-cloud-agent-attachments";
+export { AGENT_SCENE_DEFS, AgentChatComposer, AgentImagePreview, AgentSceneCapsules, type AgentSceneBucket } from "./canvas-cloud-agent-composer";
+
 type CloudAgentOperationImpact = {
     operationCount: number;
     affectedNodeCount: number;
@@ -75,12 +55,14 @@ export type CloudAgentFormOption = { id?: string; label: string; detail?: string
 export type CloudAgentFormField = {
     id: string;
     title: string;
-    type: "single_select" | "segmented" | "text" | "textarea" | "model_picker";
+    type: "single_select" | "multi_select" | "segmented" | "text" | "textarea" | "model_picker";
     options?: CloudAgentFormOption[];
-    defaultValue?: string;
+    defaultValue?: string | string[];
     required?: boolean;
     allowCustom?: boolean;
     placeholder?: string;
+    /** 问卷分组名：同组字段放在一个小标题下。 */
+    section?: string;
 };
 export type CloudAgentUserQuestion = {
     question: string;
@@ -91,15 +73,22 @@ export type CloudAgentUserQuestion = {
     allowFreeform?: boolean;
     round?: number;
     maxRounds?: number;
+    /** 提交后在画布上生成「决策确认单」节点（长流程开工前的问卷）。 */
+    recordDecision?: boolean;
 };
+/** 问卷答案整理成的决策确认单：标题与 Markdown 正文。 */
+export type CloudAgentDecisionRecord = { title: string; markdown: string };
 export type CloudAgentFormAnswer = {
     type: "form_answer";
     questionId?: string;
-    answers: Record<string, string>;
-    displayAnswers?: Record<string, string>;
+    answers: Record<string, string | string[]>;
+    displayAnswers?: Record<string, string | string[]>;
     fieldTitles?: Record<string, string>;
     skippedFields?: string[];
     useRecommendedDefaults?: boolean;
+    additionalNotes?: string;
+    /** 已写入画布的决策确认单节点 ID，Agent 后续以它为准。 */
+    decisionNodeId?: string;
 };
 export type CloudAgentChatMessage = {
     id: string;
@@ -118,12 +107,33 @@ export type CloudAgentChatMessage = {
     planItems?: CloudAgentPlanItem[];
     /** 运行已进入终态，但计划项仍未全部完成；用于历史恢复时停止显示 loading。 */
     planTerminal?: boolean;
+    /** 批量生成进度（media_batch_progress 合并结果），由输入区上方的批次进度条渲染。 */
+    mediaBatch?: CloudAgentMediaBatchProgress;
     question?: CloudAgentUserQuestion;
     formAnswer?: CloudAgentFormAnswer;
+    /** 上下文压缩状态；数值只展示 Pi SDK 实际提供的估计值。 */
+    compaction?: { status: "pending" | "completed" | "failed" | "aborted"; compactionId?: string; tokensBefore?: number; estimatedTokensAfter?: number; reason?: string; errorMessage?: string };
     meta?: string;
     detail?: unknown;
     attachments?: CloudAgentChatAttachment[];
-    interjection?: "sent" | "undelivered";
+    canvasReferenceNodeId?: string;
+    interjection?: CloudAgentInterjectionState;
+    /** Agent 修改了长期记忆：applied 可撤销，pending 等用户在设置里确认。 */
+    memoryUpdate?: CloudAgentMemoryUpdate;
+    /** Agent 推荐安装的技能市场技能；安装与否由用户决定。 */
+    skillSuggestion?: CloudAgentSkillSuggestion;
+};
+
+export type CloudAgentMemoryUpdate = {
+    revisionId: string;
+    status: "applied" | "pending";
+    summary: string;
+    changes: Array<{ kind: "add" | "replace" | "remove"; section: string; before?: string; after?: string }>;
+};
+
+export type CloudAgentSkillSuggestion = {
+    reason: string;
+    skills: Array<{ skillId: string; name: string; summary?: string; tag?: string }>;
 };
 
 /**
@@ -142,7 +152,6 @@ export function agentControlMessage(id: string, text: string, meta?: string): Cl
     return { id, role: "system", text, meta };
 }
 
-
 const AGENT_FORM_FIELD_LABELS: Record<string, string> = {
     genre: "题材",
     aspectRatio: "画幅",
@@ -159,10 +168,17 @@ const AGENT_FORM_VALUE_LABELS: Record<string, string> = {
     absurd: "荒诞",
 };
 
-function formAnswerRecord(value: unknown): Record<string, string> | undefined {
+function formAnswerRecord(value: unknown): Record<string, string | string[]> | undefined {
     if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-    const entries = Object.entries(value).filter(([, item]) => typeof item === "string" && item.trim());
-    return entries.length ? Object.fromEntries(entries.map(([key, item]) => [key, String(item)])) : undefined;
+    const entries: Record<string, string | string[]> = {};
+    for (const [key, item] of Object.entries(value)) {
+        if (typeof item === "string" && item.trim()) entries[key] = item;
+        if (Array.isArray(item)) {
+            const values = item.filter((entry): entry is string => typeof entry === "string" && Boolean(entry.trim()));
+            if (values.length) entries[key] = values;
+        }
+    }
+    return Object.keys(entries).length ? entries : undefined;
 }
 
 export function parseCloudAgentFormAnswer(value: string): CloudAgentFormAnswer | undefined {
@@ -177,9 +193,13 @@ export function parseCloudAgentFormAnswer(value: string): CloudAgentFormAnswer |
             questionId: typeof record.questionId === "string" ? record.questionId : undefined,
             answers,
             displayAnswers: formAnswerRecord(record.displayAnswers),
-            fieldTitles: formAnswerRecord(record.fieldTitles),
+            fieldTitles:
+                record.fieldTitles && typeof record.fieldTitles === "object" && !Array.isArray(record.fieldTitles)
+                    ? Object.fromEntries(Object.entries(record.fieldTitles).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+                    : undefined,
             skippedFields: Array.isArray(record.skippedFields) ? record.skippedFields.filter((item): item is string => typeof item === "string") : [],
             useRecommendedDefaults: record.useRecommendedDefaults === true,
+            additionalNotes: typeof record.additionalNotes === "string" ? record.additionalNotes : undefined,
         };
     } catch {
         return undefined;
@@ -196,7 +216,7 @@ function agentFormValueLabel(value: string) {
 
 function AgentFormAnswerCard({ answer, theme }: { answer: CloudAgentFormAnswer; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
     const values = answer.displayAnswers && Object.keys(answer.displayAnswers).length ? answer.displayAnswers : answer.answers;
-    const entries = Object.entries(values).filter(([, value]) => value.trim());
+    const entries = Object.entries(values).filter(([, value]) => (Array.isArray(value) ? value.length > 0 : value.trim()));
     return (
         <div className="agent-form-answer-card" style={{ color: theme.node.text }}>
             <div className="agent-form-answer-heading">已确认创作方向</div>
@@ -206,9 +226,20 @@ function AgentFormAnswerCard({ answer, theme }: { answer: CloudAgentFormAnswer; 
                     {entries.map(([key, value]) => (
                         <div className="agent-form-answer-row" key={key}>
                             <span className="agent-form-answer-label">{agentFormFieldLabel(key, answer.fieldTitles)}</span>
-                            <span className="agent-form-answer-value">{answer.displayAnswers?.[key] || agentFormValueLabel(value)}</span>
+                            <span className="agent-form-answer-value">{answer.displayAnswers?.[key] || (Array.isArray(value) ? value.map(agentFormValueLabel).join("、") : agentFormValueLabel(value))}</span>
                         </div>
                     ))}
+                    {answer.additionalNotes ? (
+                        <div className="agent-form-answer-row">
+                            <span className="agent-form-answer-label">补充说明</span>
+                            <span className="agent-form-answer-value">{answer.additionalNotes}</span>
+                        </div>
+                    ) : null}
+                </div>
+            ) : answer.additionalNotes ? (
+                <div className="agent-form-answer-row">
+                    <span className="agent-form-answer-label">补充说明</span>
+                    <span className="agent-form-answer-value">{answer.additionalNotes}</span>
                 </div>
             ) : (
                 <div className="agent-form-answer-note">已确认，按推荐方案继续</div>
@@ -218,48 +249,26 @@ function AgentFormAnswerCard({ answer, theme }: { answer: CloudAgentFormAnswer; 
 }
 
 /**
- * 类别的图标语言：三档互不串味 —— 清单用 List（读到存在与规模）、画面用 Eye（图片字节真的
- * 交给了模型）、写画布用 Pencil / 创建用 Plus；未登记的工具走中性的 Wrench。
+ * 类别的图标语言：清单用节点网格（读到存在与规模）、信息用文档、画面用眼睛（图片字节真的
+ * 交给了模型）、创建用加号方块、写画布用笔尖；未登记的工具走中性的滑杆。
  */
-function agentToolCategoryIcon(category: AgentToolCategory) {
-    if (category === "vision") return <Eye className="size-3.5" />;
-    if (category === "read") return <List className="size-3.5" />;
-    if (category === "create") return <Plus className="size-3.5" />;
-    if (category === "operate") return <Pencil className="size-3.5" />;
-    return <Wrench className="size-3.5" />;
+function agentToolCategoryIcon(toolName: string, category: AgentToolCategory, retry = false) {
+    return agentActivityGlyph(category, { canvasInventory: isAgentCanvasReadTool(toolName), retry });
 }
 
 export type CloudAgentQuickAction = { label: string; prompt: string };
 
 /**
- * Turn the short numbered choices the Agent already emits into real UI actions.
- * This deliberately stays conservative: only assistant messages with 1–4
- * numbered lines are eligible, and code blocks are ignored.
+ * Compatibility helper for callers that still use the old quick-action name.
+ * Numbered prose only becomes interactive when the shared parser confirms an
+ * explicit choice prompt and a complete trailing option list.
  */
 export function extractCloudAgentQuickActions(text: string): CloudAgentQuickAction[] {
-    if (!text.trim() || text.includes("```")) return [];
-    const actions: CloudAgentQuickAction[] = [];
-    const seen = new Set<string>();
-    for (const line of text.split(/\r?\n/u)) {
-        const match = /^\s*(?:[-*]\s*)?(\d{1,2})[.)、]\s*(.+?)\s*$/u.exec(line);
-        if (!match) continue;
-        const label = match[2].replace(/^[*_\s]+|[*_\s]+$/gu, "").trim();
-        if (!label || label.length > 96 || seen.has(label)) continue;
-        seen.add(label);
-        actions.push({ label, prompt: label });
-        if (actions.length >= 4) break;
-    }
-    return actions;
+    const parsed = extractAgentReplyOptions(text);
+    return parsed?.options.map((option) => ({ label: option.text, prompt: option.text })) || [];
 }
 
 const WORKING_TEXT = "正在处理";
-const MIN_AGENT_PROMPT_HEIGHT = 60;
-const MAX_AGENT_PROMPT_HEIGHT = 240;
-
-function clampAgentPromptHeight(height: number) {
-    return Math.min(MAX_AGENT_PROMPT_HEIGHT, Math.max(MIN_AGENT_PROMPT_HEIGHT, Math.ceil(height)));
-}
-
 const AGENT_NODE_LINK_PREFIX = "#agent-node:";
 const AGENT_NODE_TYPE_LABELS: Record<string, string> = {
     image: "图片节点",
@@ -288,6 +297,8 @@ function escapeAgentNodePattern(value: string) {
 }
 
 function agentNodeTypeLabel(nodeId: string, reference?: CanvasResourceReference) {
+    // 角色卡底层是 text 节点，sourceType 会是 text；按资源 kind 先识别，避免报成"文本节点"。
+    if (reference?.kind === "character") return "角色卡";
     const sourceType = String(reference?.sourceType || "");
     if (sourceType && AGENT_NODE_TYPE_LABELS[sourceType]) return AGENT_NODE_TYPE_LABELS[sourceType];
     const prefix = AGENT_NODE_TYPE_PREFIXES.find((candidate) => nodeId.startsWith(`${candidate}-`));
@@ -399,18 +410,29 @@ function createAgentMessageMarkdownComponents(references: CanvasResourceReferenc
     };
 }
 
-export function AgentChatMessage({
+// 面板输入、流式输出都会让对话列表重渲染；消息组件 memo 后，只有自己的消息或展示参数变了才重新解析 Markdown。
+export const AgentChatMessage = memo(function AgentChatMessage({
     item,
+    assistantName,
     theme,
-    references = [],
+    references = EMPTY_REFERENCES,
     isStreaming = false,
     retrying = false,
     onRejectTool,
     onApproveTool,
     onRetry,
     onFocusNode,
+    onUndo,
+    undoStates,
+    onWithdrawInterjection,
+    withdrawing = false,
+    onRequeueInterjection,
+    replyOptions,
+    onReplyOption,
+    replyOptionsDisabled = false,
 }: {
     item: CloudAgentChatMessage;
+    assistantName?: string;
     theme: (typeof canvasThemes)[keyof typeof canvasThemes];
     references?: CanvasResourceReference[];
     isStreaming?: boolean;
@@ -419,22 +441,69 @@ export function AgentChatMessage({
     onApproveTool?: (id: string) => void;
     onRetry?: () => void;
     onFocusNode?: (nodeId: string) => void;
+    onUndo?: (target: AgentCanvasUndoTarget) => void;
+    undoStates?: Record<string, AgentCanvasUndoState>;
+    onWithdrawInterjection?: (messageId: string) => void;
+    withdrawing?: boolean;
+    /** 未送达的插话：作为下一轮发送，或放回队列后编辑。 */
+    onRequeueInterjection?: (messageId: string, mode: "send" | "edit") => void;
+    /** 只给最后一条、还没被回复的 Agent 消息：末尾编号选项改为可点击卡片。 */
+    replyOptions?: AgentReplyOptions | null;
+    onReplyOption?: (text: string) => void;
+    replyOptionsDisabled?: boolean;
 }) {
     const isUser = item.role === "user";
+    const reducedMotion = useReducedMotion();
     const isSystem = item.role === "system";
-    const displayedText = useTypewriterText(item.text, item.role === "assistant" && isStreaming);
+    const displayedText = useTypewriterText(item.text, item.role === "assistant" && isStreaming && !reducedMotion);
     const formAnswer = item.formAnswer ?? (isUser ? parseCloudAgentFormAnswer(item.text) : undefined);
     const markdownComponents = useMemo(() => createAgentMessageMarkdownComponents(references, onFocusNode), [onFocusNode, references]);
-    const agentMarkdownText = rewriteAgentNodeLinks(displayedText, references);
+    const showReplyOptions = Boolean(replyOptions && onReplyOption && item.role === "assistant" && !isStreaming);
+    const statusCard = item.role === "assistant" && !isStreaming ? parseAgentStatusCard(item.text) : null;
+    const assistantBody = humanizeAgentText(statusCard ? [statusCard.before, statusCard.after].filter(Boolean).join("\n\n") : displayedText);
+    const agentMarkdownText = rewriteAgentNodeLinks(showReplyOptions && replyOptions ? replyOptions.body : assistantBody, references);
+    const canvasReference = item.canvasReferenceNodeId ? references.find((reference) => reference.nodeId === item.canvasReferenceNodeId) : undefined;
+    const userCanvasMarkdown = canvasReference ? item.text.replace("此图", createAgentNodeLink(canvasReference.nodeId, canvasReference)) : item.text;
     const errorTone = item.errorSeverity === "warning" ? "warning" : "error";
-    const color = item.role === "error" ? (errorTone === "warning" ? "#b45309" : "#ef4444") : theme.node.text;
+    const color = theme.node.text;
     if (item.reasoning) {
-        return <AgentReasoningFeed items={[item]} theme={theme} />;
+        return <AgentActivityFeed items={[item]} theme={theme} live={isStreaming} />;
     }
+    if (item.compaction) {
+        const compactionIcon =
+            item.compaction.status === "pending" ? (
+                <LoaderCircle className="size-3 animate-spin" />
+            ) : item.compaction.status === "completed" ? (
+                <FoldVertical className="size-3" />
+            ) : item.compaction.status === "aborted" ? (
+                <XCircle className="size-3" />
+            ) : (
+                <CircleAlert className="size-3" />
+            );
+        return (
+            <div className="agent-status-message agent-status-message--compaction flex items-start gap-2 text-xs">
+                <AgentTimelineMarker theme={theme} tone={item.compaction.status === "failed" ? "warning" : "muted"} icon={compactionIcon} />
+                <div className="min-w-0 flex-1 py-0.5 leading-5" style={{ color: theme.node.muted }}>
+                    {item.compaction.status === "pending" ? (
+                        <>
+                            <span className="font-medium">压缩中</span>
+                            <span className="ml-2 opacity-75">上下文已超过服务端压缩阈值，已暂停本轮执行并压缩历史（保留用户提示摘要、操作记录、未完成任务、当前工作、设计决策、限制和偏好），压完会从压缩后的上下文继续。</span>
+                        </>
+                    ) : item.compaction.status === "completed" ? (
+                        <span className="font-medium">{item.text}</span>
+                    ) : (
+                        <span className="font-medium">{item.text || item.compaction.errorMessage || (item.compaction.status === "aborted" ? "上下文压缩已取消" : "上下文压缩失败")}</span>
+                    )}
+                </div>
+            </div>
+        );
+    }
+    if (item.memoryUpdate) return <AgentMemoryUpdateCard update={item.memoryUpdate} theme={theme} />;
+    if (item.skillSuggestion) return <AgentSkillSuggestionCard suggestion={item.skillSuggestion} theme={theme} />;
     if (isSystem) {
         return (
             <div className="agent-status-message agent-status-message--system flex items-start gap-2 text-xs">
-                <AgentTimelineMarker theme={theme} tone="muted" icon={<Sparkles className="size-3" />} />
+                <AgentTimelineMarker theme={theme} tone="muted" icon={<Info className="size-3" />} />
                 <div className="min-w-0 flex-1 py-0.5 leading-5" style={{ color: theme.node.muted }}>
                     {item.text}
                     {item.meta ? <span className="ml-2 opacity-60">{item.meta}</span> : null}
@@ -446,100 +515,219 @@ export function AgentChatMessage({
         if (objectField(item.detail, "status") === "pending") return <AgentPendingToolCard summary={item.text} detail={item.detail} theme={theme} onReject={() => onRejectTool?.(item.id)} onApprove={() => onApproveTool?.(item.id)} />;
         return (
             <div className="flex min-w-0 items-start">
-                <AgentToolCard title={item.title || "工具调用"} text={item.text} detail={item.detail} theme={theme} references={references} onFocusNode={onFocusNode} />
+                <AgentToolCard title={item.title || "工具调用"} text={item.text} detail={item.detail} theme={theme} references={references} onFocusNode={onFocusNode} onUndo={onUndo} undoStates={undoStates} />
             </div>
         );
     }
     if (item.role === "error") {
+        const title = item.title || (errorTone === "warning" ? "Agent 正在重试" : "Agent 暂时无法继续");
+        const { description, diagnosticId } = agentErrorContent(item.text, title);
         return (
-            <div className={`agent-status-message agent-status-message--${errorTone} flex items-start gap-2`}>
-                <AgentTimelineMarker theme={theme} tone={errorTone} icon={errorTone === "warning" ? <CircleAlert className="size-3.5" /> : <CircleAlert className="size-3.5" />} />
-                <div className="min-w-0 flex-1 py-0.5 text-[13px] leading-5">
-                    <div className="agent-error-title font-medium" style={{ color }}>
-                        {item.title || (errorTone === "warning" ? "Agent 正在重试" : "Agent 暂时无法继续")}
-                    </div>
-                    <div className="agent-error-detail whitespace-pre-wrap break-words" style={{ color: theme.node.muted }}>
-                        {item.text}
-                    </div>
-                    {item.meta ? (
-                        <div className="agent-error-meta text-[var(--fs-label)]" style={{ color: theme.node.muted }}>
-                            {item.meta}
+            <motion.div className="agent-error-reveal" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} transition={{ duration: reducedMotion ? 0 : 0.2, ease: "easeOut" }}>
+                <div className={`agent-status-message agent-status-message--${errorTone} agent-error-message`}>
+                    <span className="agent-error-icon" aria-hidden="true">
+                        <CircleAlert className="size-3.5" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                        <div className="agent-error-header" role="status">
+                            <span className="agent-error-title">{title}</span>
+                            {onRetry ? (
+                                <Button
+                                    type="text"
+                                    size="small"
+                                    className="agent-error-retry"
+                                    icon={retrying ? <LoaderCircle className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />}
+                                    disabled={retrying}
+                                    onClick={onRetry}
+                                    title="用同样的内容重新发起一轮（会重新计费）"
+                                >
+                                    {retrying ? "重试中" : "重试本轮"}
+                                </Button>
+                            ) : null}
                         </div>
-                    ) : null}
-                    {onRetry ? (
-                        <Button type="text" size="small" className="mt-1 !h-7 !px-0" icon={retrying ? <LoaderCircle className="size-3.5 animate-spin" /> : <RotateCcw className="size-3.5" />} disabled={retrying} onClick={onRetry}>
-                            {retrying ? "重试中" : "重试本轮"}
-                        </Button>
-                    ) : null}
+                        {description ? <p className="agent-error-detail">{description}</p> : null}
+                        {item.meta ? <p className="agent-error-meta">{item.meta}</p> : null}
+                        {diagnosticId ? (
+                            <details className="agent-error-diagnostics">
+                                <summary>
+                                    <ChevronDown className="size-3" aria-hidden="true" />
+                                    诊断信息
+                                </summary>
+                                <div className="agent-error-diagnostics-body">
+                                    <p>如反复出现，请将诊断号反馈给管理员。</p>
+                                    <code>{diagnosticId}</code>
+                                </div>
+                            </details>
+                        ) : null}
+                    </div>
                 </div>
-            </div>
+            </motion.div>
         );
     }
+    const copyable = !isStreaming && !formAnswer && Boolean(item.text.trim()) && (isUser || item.role === "assistant");
+    const author = item.role === "assistant" ? assistantName : undefined;
     return (
-        <div className={`flex items-start gap-3 ${isUser ? "justify-end" : "justify-start"}`}>
-            <div className={`agent-message-body min-w-0 text-sm leading-6 ${isUser ? "agent-message-user max-w-[82%] px-4 py-3 text-right" : "max-w-full flex-1 text-left"}`} style={{ color }}>
-                {item.interjection ? (
-                    <span
-                        className="mb-1 inline-flex items-center rounded-full px-1.5 py-[1px] text-[var(--fs-label)] leading-4"
-                        style={item.interjection === "undelivered" ? { background: `${theme.accent.danger}22`, color: theme.accent.danger } : { background: "rgba(255,255,255,0.16)", opacity: 0.72 }}
-                    >
-                        {item.interjection === "undelivered" ? "插话未送达" : "插话"}
-                    </span>
+        <div className={`agent-message-row flex items-start gap-3 ${isUser ? "justify-end" : "justify-start"}`} data-agent-role={item.role} data-agent-interjection={item.interjection || undefined} role={author ? "group" : undefined} aria-label={author}>
+            <div className={`flex min-w-0 max-w-full flex-col ${isUser ? "items-end" : "flex-1 items-stretch"}`}>
+                <div className={`agent-message-body min-w-0 text-sm leading-6 ${isUser ? "agent-message-user px-3 py-2 text-left" : "max-w-full text-left"}`} style={{ color }}>
+                    {item.interjection ? (
+                        <span className="mb-1 inline-flex flex-wrap items-center justify-end gap-2">
+                            <span
+                                className="inline-flex items-center rounded-full px-2 py-[1px] text-[var(--fs-label)] leading-4"
+                                style={item.interjection === "undelivered" ? { background: `${theme.accent.danger}22`, color: theme.accent.danger } : { background: "rgba(255,255,255,0.16)", opacity: 0.72 }}
+                            >
+                                {agentInterjectionLabel(item.interjection)}
+                            </span>
+                            {item.interjection === "sent" && onWithdrawInterjection ? (
+                                // 只撤回这句插话：不会停止本轮，也不会取消已提交的生成任务；原话回到排队队首。
+                                <button
+                                    type="button"
+                                    className="agent-interjection-action"
+                                    disabled={withdrawing}
+                                    title="撤回到队列：这句不再送给本轮，回到排队队首；本轮继续运行，已提交的生成任务不受影响"
+                                    aria-label="撤回这句插话"
+                                    onClick={() => onWithdrawInterjection(item.id)}
+                                >
+                                    {withdrawing ? <LoaderCircle className="size-3 animate-spin" aria-hidden="true" /> : <CornerUpLeft className="size-3" aria-hidden="true" />}
+                                    撤回到队列
+                                </button>
+                            ) : null}
+                            {item.interjection === "undelivered" && onRequeueInterjection ? (
+                                <>
+                                    <button type="button" className="agent-interjection-action" title="把这句作为下一轮发送" aria-label="把这句未送达的插话作为下一轮发送" onClick={() => onRequeueInterjection(item.id, "send")}>
+                                        作为下一轮发送
+                                    </button>
+                                    <button type="button" className="agent-interjection-action" title="放回队列并编辑" aria-label="编辑这句未送达的插话" onClick={() => onRequeueInterjection(item.id, "edit")}>
+                                        编辑
+                                    </button>
+                                </>
+                            ) : null}
+                        </span>
+                    ) : null}
+                    {item.role === "assistant" ? (
+                        <>
+                            {statusCard ? <AgentStatusCard data={statusCard} /> : null}
+                            {agentMarkdownText ? (
+                                <AIMessageMarkdown className="agent-answer-prose" isStreaming={isStreaming} streamingAnimation="none" components={markdownComponents}>
+                                    {agentMarkdownText}
+                                </AIMessageMarkdown>
+                            ) : null}
+                            {showReplyOptions && replyOptions && onReplyOption ? <AgentReplyOptionCards options={replyOptions.options} disabled={replyOptionsDisabled} onSelect={(option) => onReplyOption(option.text)} /> : null}
+                        </>
+                    ) : isUser && canvasReference ? (
+                        <AIMessageMarkdown className="text-left" components={markdownComponents}>
+                            {userCanvasMarkdown}
+                        </AIMessageMarkdown>
+                    ) : formAnswer ? (
+                        <AgentFormAnswerCard answer={formAnswer} theme={theme} />
+                    ) : (
+                        <AgentMessageText text={item.text} references={references} />
+                    )}
+                    {item.attachments?.length ? <AgentMessageAttachments attachments={item.attachments} /> : null}
+                    {item.meta ? <div className="mt-1 text-[var(--fs-label)] opacity-45">{item.meta}</div> : null}
+                </div>
+                {copyable ? (
+                    <div className="agent-message-footer">
+                        {author ? (
+                            <span className="agent-answer-signature" aria-hidden="true">
+                                {author}
+                            </span>
+                        ) : null}
+                        <AgentMessageCopyButton text={agentCopyText(item.text, references)} />
+                    </div>
                 ) : null}
-                {item.role === "assistant" ? (
-                    <AIMessageMarkdown className="text-left" isStreaming={isStreaming} streamingAnimation="none" components={markdownComponents}>
-                        {agentMarkdownText}
-                    </AIMessageMarkdown>
-                ) : formAnswer ? (
-                    <AgentFormAnswerCard answer={formAnswer} theme={theme} />
-                ) : (
-                    <AgentMessageText text={item.text} references={references} />
-                )}
-                {item.attachments?.length ? <AgentMessageAttachments attachments={item.attachments} /> : null}
-                {item.meta ? <div className="mt-1 text-[var(--fs-label)] opacity-45">{item.meta}</div> : null}
             </div>
+        </div>
+    );
+});
+/** 写入剪贴板：优先用异步剪贴板接口；非 HTTPS 或权限被拒时退回隐藏文本框加 execCommand。 */
+async function writeClipboardText(text: string) {
+    if (navigator.clipboard?.writeText) {
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch {
+            // 继续尝试旧方法。
+        }
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none";
+    document.body.append(area);
+    area.select();
+    try {
+        return document.execCommand("copy");
+    } catch {
+        return false;
+    } finally {
+        area.remove();
+    }
+}
+/** 消息下方的「复制」：悬停或键盘聚焦时出现，触屏常显；复制后按钮上显示「已复制」，不弹全局提示。 */
+function AgentMessageCopyButton({ text }: { text: string }) {
+    const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+    useEffect(() => {
+        if (state === "idle") return;
+        const timer = window.setTimeout(() => setState("idle"), 1600);
+        return () => window.clearTimeout(timer);
+    }, [state]);
+    return (
+        <div className="agent-message-actions">
+            <button
+                type="button"
+                className="agent-message-action"
+                aria-label="复制这条消息"
+                onClick={(event) => {
+                    const trigger = event.currentTarget;
+                    void writeClipboardText(text).then((copied) => {
+                        setState(copied ? "copied" : "failed");
+                        // 旧方法会把焦点移到临时文本框，复制完放回按钮，键盘用户不丢位置。
+                        if (document.activeElement !== trigger) trigger.focus({ preventScroll: true });
+                    });
+                }}
+            >
+                {state === "copied" ? <Check className="size-3" aria-hidden="true" /> : <Copy className="size-3" aria-hidden="true" />}
+                <span aria-live="polite">{state === "copied" ? "已复制" : state === "failed" ? "复制失败" : "复制"}</span>
+            </button>
         </div>
     );
 }
 
-/**
- * 推理是辅助信息，不应与正文和工具输出争夺主视觉。一个事件流里的连续摘要
- * 合并成一个入口，默认收起；需要排查时再展开查看完整内容。
- */
-export function AgentReasoningFeed({ items, theme }: { items: CloudAgentChatMessage[]; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
-    const streaming = items.some((item) => item.streaming);
-    const text = items
-        .map((item) => item.text.trim())
-        .filter(Boolean)
-        .join("\n\n");
-    const countLabel = items.length > 1 ? `${items.length} 段 · ` : "";
-    return (
-        <div className="agent-reasoning" style={{ "--agent-reasoning-accent": theme.accent.primary } as CSSProperties}>
-            <details className={`agent-reasoning-card${streaming ? " is-streaming" : ""}`}>
-                <summary className="agent-reasoning-summary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-current/20">
-                    <span className="agent-reasoning-copy">
-                        <span className="agent-reasoning-title">{streaming ? "模型正在思考" : "模型思考"}</span>
-                        <span className="agent-reasoning-subtitle">{streaming ? "实时整理 · 点击查看" : `${countLabel}点击查看`}</span>
-                    </span>
-                    <span className={`agent-reasoning-status${streaming ? " is-live" : ""}`}>
-                        {streaming ? <span className="agent-reasoning-status-dot" aria-hidden="true" /> : null}
-                        {streaming ? "实时" : "查看"}
-                    </span>
-                    <ChevronDown className="agent-reasoning-chevron" aria-hidden="true" />
-                </summary>
-                <div className="agent-reasoning-content" data-canvas-wheel-scroll>
-                    <div className="agent-reasoning-text">{text || (streaming ? "正在整理思路…" : "暂无可展示的推理摘要")}</div>
-                </div>
-            </details>
-        </div>
-    );
+const EMPTY_REFERENCES: CanvasResourceReference[] = [];
+
+function agentInterjectionLabel(state: CloudAgentInterjectionState) {
+    switch (state) {
+        case "undelivered":
+            return "插话未送达";
+        case "withdrawn":
+            return "插话已撤回";
+        case "delivered":
+            return "插话已送达";
+        case "requeued":
+            return "已转为下一轮";
+        case "sending":
+            return "插话 · 发送中";
+        default:
+            return "插话 · 等待送达";
+    }
+}
+
+/** 操作段与推理段每次都由消息列表重新切出新数组；元素都没变就视为同一段，不重渲染。 */
+function sameFeedProps<P extends { items: readonly CloudAgentChatMessage[] }>(previous: P, next: P) {
+    const keys = Object.keys(next) as Array<keyof P>;
+    if (keys.length !== Object.keys(previous).length) return false;
+    return keys.every((key) => {
+        if (key !== "items") return Object.is(previous[key], next[key]);
+        return previous.items === next.items || (previous.items.length === next.items.length && previous.items.every((item, index) => item === next.items[index]));
+    });
 }
 
 /**
  * Agent SSE events contain text chunks. Keep the full text in the message
- * state, but reveal one code point at a time so a chunk never appears as a
- * whole block. The loop continues briefly after the stream ends to drain any
- * text that was buffered by the network.
+ * state, but reveal it in small batches. A fixed one-code-point delay lets a
+ * fast stream build an ever-growing queue, so the batch grows with the
+ * backlog and eventually catches up to the latest text in one render.
  */
 function useTypewriterText(targetText: string, shouldAnimate: boolean) {
     const targetRef = useRef(targetText);
@@ -567,16 +755,21 @@ function useTypewriterText(targetText: string, shouldAnimate: boolean) {
             }
 
             const currentCharacters = Array.from(visibleRef.current);
-            if (currentCharacters.length >= targetCharacters.length) {
+            const pendingCharacters = targetCharacters.length - currentCharacters.length;
+            if (pendingCharacters <= 0) {
                 runningRef.current = false;
                 timerRef.current = null;
                 return;
             }
 
-            const nextText = targetCharacters.slice(0, currentCharacters.length + 1).join("");
+            // Normal output remains visibly animated. Once stream chunks start
+            // outrunning the renderer, increase the batch instead of queuing
+            // every code point behind a fixed 16ms delay.
+            const revealCount = pendingCharacters > 384 ? pendingCharacters : pendingCharacters > 192 ? 32 : pendingCharacters > 96 ? 16 : pendingCharacters > 24 ? 8 : 3;
+            const nextText = targetCharacters.slice(0, currentCharacters.length + revealCount).join("");
             visibleRef.current = nextText;
             setVisibleText(nextText);
-            timerRef.current = window.setTimeout(step, 16);
+            timerRef.current = window.setTimeout(step, 12);
         };
 
         step();
@@ -611,7 +804,7 @@ function AgentMessageText({ text, references }: { text: string; references: Canv
                 part.reference ? (
                     <span key={`${part.token}-${index}`} className="agent-message-mention" title={part.reference.title || part.reference.label}>
                         <span aria-hidden="true" className="agent-message-mention-icon">
-                            {part.reference.kind === "skill" ? "✦" : "@"}
+                            {part.reference.kind === "skill" ? <Blocks className="inline-block size-[1em] align-[-0.125em]" /> : "@"}
                         </span>
                         <span>{part.reference.label}</span>
                     </span>
@@ -658,7 +851,7 @@ export function AgentPendingToolCard({ summary, detail, theme, onReject, onAppro
             <div className="agent-pending-tool min-w-0 flex-1 rounded-lg border py-2 pl-3 pr-3" style={{ borderColor: "rgba(249,115,22,.22)", background: "rgba(249,115,22,.05)", color: theme.node.text }}>
                 <div className="flex items-start gap-3">
                     <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2 text-[13px] font-semibold leading-5">
+                        <div className="flex flex-wrap items-center gap-2 text-[var(--fs-ui)] font-semibold leading-5">
                             <span>需要你的确认</span>
                             <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[var(--fs-label)] font-medium" style={{ color: "#f97316", background: "rgba(249,115,22,.1)" }}>
                                 等待确认
@@ -678,7 +871,7 @@ export function AgentPendingToolCard({ summary, detail, theme, onReject, onAppro
                             <ImpactMetric label="生成" value={impact.generationCount} attention={impact.generationCount > 0} theme={theme} />
                         </div>
                         {impact.items.length ? (
-                            <div className="mt-3 space-y-1.5">
+                            <div className="mt-3 space-y-2">
                                 {impact.items.map((item, index) => (
                                     <div key={`${item}-${index}`} className="flex gap-2 text-xs leading-5" style={{ color: theme.node.muted }}>
                                         <span className="mt-2 size-1 shrink-0 rounded-full bg-current" />
@@ -687,7 +880,7 @@ export function AgentPendingToolCard({ summary, detail, theme, onReject, onAppro
                                 ))}
                             </div>
                         ) : null}
-                        {impact.warning ? <div className="mt-3 rounded-md bg-amber-500/[.08] px-2.5 py-2 text-xs leading-5 text-amber-700 dark:text-amber-300">{impact.warning}</div> : null}
+                        {impact.warning ? <div className="mt-3 rounded-md bg-amber-500/[.08] px-2 py-2 text-xs leading-5 text-amber-700 dark:text-amber-300">{impact.warning}</div> : null}
                     </div>
                 ) : null}
                 {onReject || onApprove ? (
@@ -739,6 +932,8 @@ export function AgentToolCard({
     theme,
     references = [],
     onFocusNode,
+    onUndo,
+    undoStates,
 }: {
     title: string;
     text: string;
@@ -746,6 +941,8 @@ export function AgentToolCard({
     theme: (typeof canvasThemes)[keyof typeof canvasThemes];
     references?: CanvasResourceReference[];
     onFocusNode?: (nodeId: string) => void;
+    onUndo?: (target: AgentCanvasUndoTarget) => void;
+    undoStates?: Record<string, AgentCanvasUndoState>;
 }) {
     const state = toolCardState(title, text, detail);
     const toolName = agentToolName(title, detail);
@@ -753,50 +950,53 @@ export function AgentToolCard({
     const categoryLabel = agentToolCategoryLabel(toolName, category);
     const summary = friendlyAgentToolSummary(toolName, text, detail);
     const actions = agentCanvasActions(toolName, detail, references);
+    const undoTarget = agentCanvasUndoTarget(detail);
+    const undoState: AgentCanvasUndoState | undefined = objectField(detail, "undoStatus") === "undone" ? { status: "done" } : undoTarget ? undoStates?.[agentCanvasUndoKey(undoTarget)] : undefined;
     const isNodeRead = toolName === "canvas_get_state" && category === "read";
     const [readExpanded, setReadExpanded] = useState(false);
     const visibleActions = actions.slice(0, isNodeRead && !readExpanded ? 1 : 8);
     const collapsedReadNodeCount = isNodeRead ? Math.max(0, actions.length - visibleActions.length) : 0;
     const isPlain = !actions.length && !state.isError;
     const conciseError = text.length > 180 ? `${text.slice(0, 180)}…` : text;
-    const categoryIcon = agentToolCategoryIcon(category);
     const retry = agentToolRetry(detail);
+    const categoryIcon = agentToolCategoryIcon(toolName, category, Boolean(retry));
     const attempts = objectField(detail, "retryAttempts");
     if (retry && Array.isArray(attempts)) {
+        // 标签本身已含"已恢复 / 未完成"，这里只补尝试次数，避免重复拼接状态词。
         const label = agentToolRetryLabel(retry);
+        const progress = `${retry.attempt}/${retry.maxAttempts} 次尝试${retry.status === "recovered" ? "" : "未通过"}`;
         return (
-            <details data-agent-tool-retry className="min-w-0 flex-1 text-xs leading-5" style={{ color: theme.node.muted }}>
-                <summary className="cursor-pointer rounded-sm focus-visible:outline focus-visible:outline-2" style={{ outlineColor: theme.node.muted }}>
-                    {retry.status === "recovered" ? `${label} · 已恢复` : `${label} · ${retry.attempt}/${retry.maxAttempts} 次尝试未通过`}
+            <details data-agent-tool-retry className="agent-tool-retry min-w-0 flex-1" data-agent-tone={retry.status === "recovered" ? "other" : "warning"}>
+                <summary className="agent-tool-step">
+                    <span className="agent-tool-step-glyph" aria-hidden="true">
+                        {categoryIcon}
+                    </span>
+                    <span className="agent-tool-summary">{`${label} · ${progress}`}</span>
+                    <AgentChevronGlyph className="agent-activity-chevron" />
                 </summary>
-                <ol className="mt-2 space-y-1 pl-4" aria-label="自动纠正详情">
+                <ol className="agent-tool-retry-list" aria-label="自动纠正详情">
                     {(attempts as AgentToolRetryAttempt[]).map((attempt, index) => (
-                        <li key={attempt.id} className="whitespace-pre-wrap break-words">
-                            第 {index + 1} 次：{attempt.text}
+                        <li key={attempt.id}>
+                            <span className="agent-tool-retry-index">{index + 1}</span>
+                            <span className="min-w-0 whitespace-pre-wrap break-words">{attempt.text}</span>
                         </li>
                     ))}
                 </ol>
             </details>
         );
     }
+    const tone = state.isError ? "error" : state.label === "未生效" ? "warning" : category;
     return (
-        <div data-agent-tool-card className={`agent-tool-row agent-tool-row--${category}${isPlain ? " agent-tool-row--plain" : ""} flex min-w-0 flex-1 items-start gap-2.5 text-left`} style={{ color: theme.node.text }}>
-            <span className="agent-tool-status shrink-0" style={{ color: state.color }} aria-hidden="true">
-                {state.icon}
-            </span>
-            <div className="min-w-0 flex-1 break-words text-xs leading-5" style={{ color: state.isError ? state.color : theme.node.muted }}>
-                <div className="agent-tool-header">
-                    <span className="agent-tool-category">
-                        {categoryIcon}
-                        <span>{categoryLabel}</span>
-                    </span>
-                    <span className="agent-tool-summary">{summary}</span>
-                    {state.label !== "已完成" ? (
-                        <span className="agent-tool-label" style={{ color: state.color }}>
-                            {state.label}
-                        </span>
-                    ) : null}
-                </div>
+        <div data-agent-tool-card data-agent-tone={tone} className={`agent-tool-row agent-tool-row--${category}${isPlain ? " agent-tool-row--plain" : ""}${state.isError ? " is-error" : ""}`}>
+            <div className="agent-tool-step">
+                <span className="agent-tool-step-glyph" aria-hidden="true">
+                    {categoryIcon}
+                </span>
+                <span className="sr-only">{categoryLabel}：</span>
+                <span className="agent-tool-summary">{summary}</span>
+                {state.label !== "已完成" ? <span className="agent-tool-label">{state.label}</span> : null}
+            </div>
+            <div className="agent-tool-extra min-w-0 break-words">
                 {actions.length ? (
                     <div className="agent-tool-action-list">
                         {visibleActions.map((action) => (
@@ -819,21 +1019,37 @@ export function AgentToolCard({
                         ) : null}
                     </div>
                 ) : null}
-                {state.isError && text && text !== summary ? (
-                    <span className="mt-1 block whitespace-pre-wrap break-words" style={{ color: theme.node.muted }}>
-                        {conciseError}
-                    </span>
-                ) : null}
+                {state.isError && text && text !== summary ? <span className="agent-tool-note whitespace-pre-wrap">{conciseError}</span> : null}
                 {state.isError && text.length > 180 ? (
-                    <details className="mt-1" style={{ color: theme.node.muted }}>
+                    <details className="agent-tool-note">
                         <summary className="cursor-pointer">查看完整错误详情</summary>
                         <p className="whitespace-pre-wrap break-words">{text}</p>
                     </details>
                 ) : null}
-                {state.isError && objectField(objectField(detail, "result"), "taskId") ? (
-                    <span className="mt-1 block break-all" style={{ color: theme.node.muted }}>
-                        任务 ID：{String(objectField(objectField(detail, "result"), "taskId"))}
+                {state.isError && objectField(objectField(detail, "result"), "taskId") ? <span className="agent-tool-note break-all">任务 ID：{String(objectField(objectField(detail, "result"), "taskId"))}</span> : null}
+                {undoState?.status === "error" ? (
+                    <span className="agent-tool-note text-[var(--status-error)]" role="alert">
+                        撤销失败：{undoState.error || "请检查画布状态后重试"}
                     </span>
+                ) : null}
+                {undoState?.status === "done" ? (
+                    <span className="agent-tool-note text-[var(--status-success)]" role="status">
+                        此步骤已撤销
+                    </span>
+                ) : null}
+                {undoTarget && onUndo && undoState?.status !== "done" ? (
+                    <Button
+                        type="text"
+                        size="small"
+                        className="agent-tool-undo mt-1 !h-7 !px-2"
+                        aria-label="撤销本次画布写入"
+                        icon={undoState?.status === "pending" ? <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" /> : <Undo2 className="size-3.5" />}
+                        loading={undoState?.status === "pending"}
+                        disabled={undoState?.status === "pending"}
+                        onClick={() => onUndo?.(undoTarget)}
+                    >
+                        {undoState?.status === "pending" ? "撤销中" : undoState?.status === "error" ? "重新撤销" : "撤销这一步"}
+                    </Button>
                 ) : null}
             </div>
             {state.label === "已完成" ? <span className="sr-only">已完成</span> : null}
@@ -841,86 +1057,94 @@ export function AgentToolCard({
     );
 }
 
-/**
- * Agent 的操作记录（连续的 `role === "tool"` 消息）折成一行：报最新一步，点击展开完整记录。
- *
- * 语义要点：折叠态整段只有这一行可见，所以**类别徽标必须在折叠行上**（清单 / 查看画面 /
- * 修改画布），否则默认状态看不出刚才到底是读了清单还是真看了画面。
- *
- * 展开状态用「用户覆盖 + 失败时默认展开」两段决定 —— 失败的操作不能被折进一行里看不见，
- * 但用户手动收起之后就不再自动弹开（跑动中新步骤只会追加，不会重置状态）。
- * `live` 由面板按"这一段是不是对话末尾且在跑"给出：只有还在推进时才流光。
- */
-export function AgentOperationFeed({
+export const AgentActivityFeed = memo(function AgentActivityFeed({
     items,
     theme,
-    references = [],
+    references = EMPTY_REFERENCES,
+    onInspect,
     onFocusNode,
+    onUndo,
+    undoStates,
     live = false,
 }: {
     items: CloudAgentChatMessage[];
     theme: (typeof canvasThemes)[keyof typeof canvasThemes];
     references?: CanvasResourceReference[];
+    onInspect?: () => void;
     onFocusNode?: (nodeId: string) => void;
+    onUndo?: (target: AgentCanvasUndoTarget) => void;
+    undoStates?: Record<string, AgentCanvasUndoState>;
     live?: boolean;
 }) {
-    const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+    const [expanded, setExpanded] = useState(false);
     const reducedMotion = useReducedMotion();
     const listId = useId();
     const latest = items[items.length - 1];
     if (!latest) return null;
+    const operations = items.filter((item) => item.role === "tool");
+    if (operations.length && operations.every((item) => agentPageReceiptTools.has(agentToolName(item.title || "", item.detail)))) return <AgentPageTrail items={operations} />;
+    const thoughts = items.length - operations.length;
+    const failures = operations.filter(agentOperationFailed).length;
+    const thinking = latest.reasoning === true;
+    const failed = !thinking && agentOperationFailed(latest);
+    const active = live && (thinking ? latest.streaming === true : !failed);
     const category = agentOperationCategory(latest);
-    const categoryLabel = agentToolCategoryLabel(agentToolName(latest.title || "工具执行", latest.detail), category);
-    const categoryIcon = agentToolCategoryIcon(category);
-    const label = agentOperationSegmentLabel(items);
-    // 只看最新一步的状态。前面的参数错误如果已被自动纠正，不应让整段
-    // 操作流继续保持红色并默认展开，否则用户会误以为最终动作仍然失败。
-    const failed = agentOperationFailed(latest);
-    const expanded = userExpanded ?? failed;
-    const shimmering = live && !failed;
+    const toolName = agentToolName(latest.title || "工具执行", latest.detail);
+    const retry = agentToolRetry(latest.detail);
+    const title = thinking ? (active ? "正在思考" : "思考过程") : retry ? "自动纠正" : agentToolCategoryLabel(toolName, category);
+    const preview = thinking ? "" : agentOperationSegmentLabel(operations);
+    const counts = [operations.length > 0 && `${operations.length} 步操作`, thoughts > 0 && `${thoughts} 段思考`].filter(Boolean).join(" · ");
     return (
-        <div className={`agent-operation-feed${expanded ? " is-open" : ""}${failed ? " is-failed" : ""}${shimmering ? " is-live" : ""}`} data-agent-operation-feed data-agent-category={category}>
+        <div className={`agent-activity${expanded ? " is-open" : ""}${active ? " is-live" : ""}`} data-agent-category={thinking ? "think" : category} data-agent-tone={failed ? "error" : thinking ? "think" : category}>
             <button
                 type="button"
-                className="agent-operation-toggle"
+                className="agent-activity-row agent-operation-toggle"
                 aria-expanded={expanded}
-                aria-controls={listId}
-                // aria-label 会顶掉可见文字，所以类别与最新一步必须自己报出来。
-                aria-label={`${expanded ? "收起" : "展开"} ${items.length} 步${categoryLabel}记录，最新一步：${label}`}
-                onClick={() => setUserExpanded(!expanded)}
+                aria-controls={expanded ? listId : undefined}
+                onClick={() => {
+                    if (!expanded) onInspect?.();
+                    setExpanded(!expanded);
+                }}
             >
-                <span className="agent-operation-icon" aria-hidden="true">
-                    {categoryIcon}
+                <span className="agent-activity-glyph" aria-hidden="true">
+                    {thinking ? <AgentThinkGlyph /> : agentToolCategoryIcon(toolName, category, Boolean(retry))}
                 </span>
-                <span className="agent-operation-kind">
-                    <span>{categoryLabel}</span>
-                </span>
-                {/* 换步时旧文案高模糊淡出、新文案从下方上浮（先快后慢的非线性曲线）。 */}
-                <AnimatePresence mode="wait" initial={false}>
-                    <motion.span
-                        key={label}
-                        className="agent-operation-latest"
-                        initial={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 12, filter: "blur(6px)" }}
-                        animate={reducedMotion ? { opacity: 1 } : { opacity: 1, y: 0, filter: "blur(0px)" }}
-                        exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -8, filter: "blur(8px)" }}
-                        transition={reducedMotion ? { duration: 0 } : { duration: 0.34, ease: [0.16, 1, 0.3, 1] }}
-                    >
-                        {label}
-                    </motion.span>
-                </AnimatePresence>
-                {items.length > 1 ? <span className="agent-operation-count">{items.length} 步</span> : null}
-                <ChevronDown className="agent-operation-chevron" aria-hidden="true" />
+                <span className={thinking || retry || !preview ? "agent-activity-title" : "sr-only"}>{title}</span>
+                {preview ? (
+                    <span className="agent-activity-detail" title={preview}>
+                        {preview}
+                    </span>
+                ) : null}
+                <span className="agent-activity-meta">{counts}</span>
+                {failures > 0 ? <span className="agent-activity-failures">{failures} 步未完成</span> : null}
+                <AgentChevronGlyph className="agent-activity-chevron" />
             </button>
             {expanded ? (
-                <div id={listId} className="agent-operation-list">
+                <motion.ol id={listId} className="agent-operation-list" aria-label="按时间排列的工作记录" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: reducedMotion ? 0 : 0.15 }}>
                     {items.map((item) => (
-                        <AgentChatMessage key={item.id} item={item} theme={theme} references={references} onFocusNode={onFocusNode} />
+                        <li key={item.id}>
+                            {item.reasoning ? (
+                                <div className="agent-tool-step" data-agent-tone="think">
+                                    <span className="agent-tool-step-glyph" aria-hidden="true">
+                                        <AgentThinkGlyph />
+                                    </span>
+                                    <div className="min-w-0">
+                                        <span className="agent-thought-label">思考摘要</span>
+                                        <div className="agent-reasoning-text" data-canvas-wheel-scroll>
+                                            {item.text.trim() || (active && item === latest ? "正在整理思路…" : "暂无可展示的摘要")}
+                                        </div>
+                                    </div>
+                                </div>
+                            ) : (
+                                <AgentChatMessage item={item} theme={theme} references={references} onFocusNode={onFocusNode} onUndo={onUndo} undoStates={undoStates} />
+                            )}
+                        </li>
                     ))}
-                </div>
+                </motion.ol>
             ) : null}
         </div>
     );
-}
+}, sameFeedProps);
 
 export function AgentWorkingMessage({ theme, label = WORKING_TEXT }: { theme: (typeof canvasThemes)[keyof typeof canvasThemes]; label?: string }) {
     return (
@@ -929,25 +1153,41 @@ export function AgentWorkingMessage({ theme, label = WORKING_TEXT }: { theme: (t
                 <span />
             </span>
             <span>{label}</span>
-            <span className="agent-working-caption">实时处理中</span>
         </div>
     );
 }
 
-export function AgentPlanBar({ items, theme, minimized, onToggle, terminal = false }: { items: CloudAgentPlanItem[]; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; minimized: boolean; onToggle: () => void; terminal?: boolean }) {
+export function AgentPlanBar({
+    items,
+    theme,
+    minimized,
+    onToggle,
+    terminal: runEnded = false,
+    waitingUser = false,
+}: {
+    items: CloudAgentPlanItem[];
+    theme: (typeof canvasThemes)[keyof typeof canvasThemes];
+    minimized: boolean;
+    onToggle: () => void;
+    terminal?: boolean;
+    /** 本轮停在 ask_user 等用户拍板：清单是暂停，不是停止。 */
+    waitingUser?: boolean;
+}) {
     const doneCount = items.filter((entry) => entry.status === "done").length;
     const allDone = doneCount === items.length;
+    const terminal = runEnded && !waitingUser;
     return (
         <div className="agent-plan-bar mx-3 mb-2 overflow-hidden rounded-xl" style={{ color: theme.node.text }}>
             <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left focus-visible:outline focus-visible:outline-2" aria-expanded={!minimized} onClick={onToggle}>
                 <ListChecks className="size-3.5 shrink-0" style={{ color: allDone ? "#429477" : theme.node.muted }} />
                 <span className="text-xs font-semibold">本轮待办</span>
-                <span className="text-[11px] tabular-nums opacity-50">
+                <span className="text-[var(--fs-label)] tabular-nums opacity-50">
                     {doneCount}/{items.length}
                 </span>
-                {terminal && !allDone ? <span className="shrink-0 text-[10px] opacity-55">本轮已结束，未完成项已停止</span> : null}
+                {waitingUser && !allDone ? <span className="shrink-0 text-[var(--fs-label)] opacity-55">等待你确认后继续</span> : null}
+                {terminal && !allDone ? <span className="shrink-0 text-[var(--fs-label)] opacity-55">本轮已结束，未完成项已停止</span> : null}
                 <span className="min-w-0 flex-1" />
-                <span className="shrink-0 text-[11px] opacity-50">{minimized ? "展开" : "收起"}</span>
+                <span className="shrink-0 text-[var(--fs-label)] opacity-50">{minimized ? "展开" : "收起"}</span>
                 {minimized ? <ChevronDown className="size-3.5 shrink-0 opacity-50" /> : <ChevronUp className="size-3.5 shrink-0 opacity-50" />}
             </button>
             {minimized ? null : (
@@ -957,9 +1197,9 @@ export function AgentPlanBar({ items, theme, minimized, onToggle, terminal = fal
                         const doing = entry.status === "doing";
                         const Icon = done ? CheckCircle2 : terminal ? CircleAlert : doing ? LoaderCircle : CircleDot;
                         return (
-                            <li key={entry.id} className="flex min-w-0 items-start gap-1.5 text-xs">
+                            <li key={entry.id} className="flex min-w-0 items-start gap-2 text-xs">
                                 <Icon
-                                    className={doing && !terminal ? "mt-[3px] size-3 shrink-0 animate-spin" : "mt-[3px] size-3 shrink-0"}
+                                    className={doing && !terminal && !waitingUser ? "mt-1 size-3 shrink-0 animate-spin" : "mt-1 size-3 shrink-0"}
                                     style={{ color: done ? "#429477" : terminal ? theme.node.muted : doing ? theme.accent.primary : theme.node.muted }}
                                 />
                                 <span className={done ? "min-w-0 break-words line-through opacity-50" : terminal ? "min-w-0 break-words opacity-55" : "min-w-0 break-words"}>{entry.title}</span>
@@ -972,718 +1212,348 @@ export function AgentPlanBar({ items, theme, minimized, onToggle, terminal = fal
     );
 }
 
-export function AgentQuestionBar({ question, theme, onAnswer, disabled = false }: { question: CloudAgentUserQuestion; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; onAnswer: (answer: string) => void; disabled?: boolean }) {
-    const fields = question.fields || [];
+const EMPTY_QUESTION_FIELDS: CloudAgentFormField[] = [];
+
+/** 把问卷答案整理成画布上的「决策确认单」Markdown：按分组列出每项选择，附补充说明。 */
+export function agentDecisionRecord(question: CloudAgentUserQuestion, displayAnswers: Record<string, string | string[]>, additionalNotes?: string): CloudAgentDecisionRecord {
+    const lines = ["# 决策确认单", "", `> ${question.question}`, ""];
+    let section = "";
+    for (const field of question.fields || []) {
+        if (field.section && field.section !== section) {
+            section = field.section;
+            lines.push(`## ${section}`, "");
+        }
+        const answer = displayAnswers[field.id];
+        const text = Array.isArray(answer) ? answer.join("、") : answer;
+        lines.push(`- **${field.title}**：${text?.trim() ? text : "未填写（由 Agent 按推荐处理）"}`);
+    }
+    if (additionalNotes?.trim()) lines.push("", "## 补充说明", "", additionalNotes.trim());
+    const title = question.question.length > 40 ? `${question.question.slice(0, 40)}…` : question.question;
+    return { title: `决策确认单 · ${title}`, markdown: lines.join("\n") };
+}
+
+export function AgentQuestionBar({
+    question,
+    theme,
+    onAnswer,
+    onRecordDecision,
+    disabled = false,
+}: {
+    question: CloudAgentUserQuestion;
+    theme: (typeof canvasThemes)[keyof typeof canvasThemes];
+    onAnswer: (answer: string) => void;
+    /** 问卷要求留档时，把决策确认单写进画布；返回新节点 ID（写入失败返回空）。 */
+    onRecordDecision?: (record: CloudAgentDecisionRecord) => string | null | undefined;
+    disabled?: boolean;
+}) {
+    const fields = question.fields || EMPTY_QUESTION_FIELDS;
+    // 同一分组的字段排在一起，按分组首次出现的顺序；没有分组的字段保持原位。
+    const orderedFields = useMemo(() => {
+        const sections: string[] = [];
+        for (const field of fields) if (field.section && !sections.includes(field.section)) sections.push(field.section);
+        if (!sections.length) return fields;
+        return [...fields.filter((field) => !field.section), ...sections.flatMap((section) => fields.filter((field) => field.section === section))];
+    }, [fields]);
     const isForm = question.kind === "form" || fields.length > 0;
-    const fieldDefaultValue = (field: CloudAgentFormField) => field.defaultValue || field.options?.find((option) => option.recommended)?.id || field.options?.find((option) => option.recommended)?.label || "";
-    const [values, setValues] = useState<Record<string, string>>(() => Object.fromEntries(fields.map((field) => [field.id, fieldDefaultValue(field)])));
+    const fieldDefaultValue = (field: CloudAgentFormField): string | string[] => {
+        if (field.defaultValue !== undefined) {
+            if (field.type === "multi_select") return Array.isArray(field.defaultValue) ? field.defaultValue : [field.defaultValue];
+            return Array.isArray(field.defaultValue) ? field.defaultValue[0] || "" : field.defaultValue;
+        }
+        const recommended = field.options?.filter((option) => option.recommended).map((option) => option.id || option.label) || [];
+        if (field.type === "multi_select") return recommended;
+        return recommended[0] || "";
+    };
+    const [values, setValues] = useState<Record<string, string | string[]>>(() => Object.fromEntries(fields.map((field) => [field.id, fieldDefaultValue(field)])));
     const [customFields, setCustomFields] = useState<Record<string, boolean>>({});
+    const [additionalNotes, setAdditionalNotes] = useState("");
     const [validation, setValidation] = useState("");
+    const fieldsScrollRef = useRef<HTMLDivElement>(null);
+    const fieldsContentRef = useRef<HTMLDivElement>(null);
+    const [scrollEdges, setScrollEdges] = useState({ above: false, below: false });
+    const updateScrollEdges = useCallback(() => {
+        const el = fieldsScrollRef.current;
+        if (!el) return;
+        const above = el.scrollTop > 1;
+        const below = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
+        setScrollEdges((previous) => (previous.above === above && previous.below === below ? previous : { above, below }));
+    }, []);
+    useEffect(() => {
+        const el = fieldsScrollRef.current;
+        if (!el) return;
+        el.scrollTop = 0;
+        updateScrollEdges();
+        if (typeof ResizeObserver === "undefined") return;
+        const observer = new ResizeObserver(updateScrollEdges);
+        observer.observe(el);
+        if (fieldsContentRef.current) observer.observe(fieldsContentRef.current);
+        return () => observer.disconnect();
+    }, [question.questionId, isForm, updateScrollEdges]);
 
     useEffect(() => {
         setValues(Object.fromEntries(fields.map((field) => [field.id, fieldDefaultValue(field)])));
         setCustomFields({});
+        setAdditionalNotes("");
         setValidation("");
     }, [question.questionId, fields]);
 
     const submitForm = (useDefaults = false) => {
-        const answers = useDefaults ? Object.fromEntries(fields.map((field) => [field.id, field.defaultValue || ""])) : values;
-        const missing = fields.find((field) => (field.required && !String(answers[field.id] || "").trim()) || (field.required && answers[field.id] === "other"));
+        const answers = useDefaults ? Object.fromEntries(fields.map((field) => [field.id, fieldDefaultValue(field)])) : values;
+        const missing = fields.find((field) => {
+            const value = answers[field.id];
+            const empty = Array.isArray(value) ? value.length === 0 : !String(value || "").trim();
+            return field.required && (empty || value === "other");
+        });
         if (missing) {
             setValidation(`请填写“${missing.title}”`);
+            const field = Array.from(fieldsScrollRef.current?.querySelectorAll<HTMLElement>("[data-agent-field-id]") || []).find((element) => element.dataset.agentFieldId === missing.id);
+            field?.scrollIntoView({ block: "nearest" });
+            field?.querySelector<HTMLElement>("input, textarea, button")?.focus({ preventScroll: true });
             return;
         }
         setValidation("");
-        const displayAnswers: Record<string, string> = {};
+        const displayAnswers: Record<string, string | string[]> = {};
         for (const field of fields) {
-            const value = String(answers[field.id] || "").trim();
+            const rawValue = answers[field.id];
+            if (Array.isArray(rawValue)) {
+                const selected = rawValue.map((value) => String(value).trim()).filter(Boolean);
+                if (selected.length) {
+                    displayAnswers[field.id] = selected.map((value) => field.options?.find((item) => (item.id || item.label) === value)?.label || value);
+                }
+                continue;
+            }
+            const value = String(rawValue || "").trim();
             if (!value || value === "other") continue;
             const option = field.options?.find((item) => (item.id || item.label) === value);
             displayAnswers[field.id] = option?.label || value;
         }
         const fieldTitles = Object.fromEntries(fields.map((field) => [field.id, field.title]));
-        onAnswer(JSON.stringify({ type: "form_answer", questionId: question.questionId, answers, displayAnswers, fieldTitles, skippedFields: fields.filter((field) => !String(answers[field.id] || "").trim()).map((field) => field.id), useRecommendedDefaults: useDefaults }));
+        const decisionNodeId = question.recordDecision && onRecordDecision ? onRecordDecision(agentDecisionRecord({ ...question, fields: orderedFields }, displayAnswers, additionalNotes)) || undefined : undefined;
+        onAnswer(
+            JSON.stringify({
+                type: "form_answer",
+                questionId: question.questionId,
+                answers,
+                displayAnswers,
+                fieldTitles,
+                skippedFields: fields.filter((field) => !String(answers[field.id] || "").trim()).map((field) => field.id),
+                useRecommendedDefaults: useDefaults,
+                additionalNotes: additionalNotes.trim() || undefined,
+                decisionNodeId,
+            }),
+        );
     };
 
     const stop = (event: SyntheticEvent) => {
         event.stopPropagation();
     };
     const updateValue = (field: CloudAgentFormField, value: string) => {
-        setValues((current) => ({ ...current, [field.id]: value }));
+        setValues((current) => {
+            if (field.type !== "multi_select") return { ...current, [field.id]: value };
+            const selected = Array.isArray(current[field.id]) ? (current[field.id] as string[]) : [];
+            return { ...current, [field.id]: selected.includes(value) ? selected.filter((item) => item !== value) : [...selected, value] };
+        });
         if (field.allowCustom && value === "other") setCustomFields((current) => ({ ...current, [field.id]: true }));
     };
 
-    if (isForm) {
-        return (
-            <div className="agent-question-bar agent-question-form mx-3 mb-2 overflow-hidden rounded-xl" style={{ color: theme.node.text }}>
-                <div className="flex items-start gap-2 px-3 pt-2.5">
-                    <HelpCircle className="mt-[1px] size-3.5 shrink-0" style={{ color: theme.accent.primary }} />
-                    <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 text-[10px] opacity-55">{question.round && question.maxRounds ? `确认 ${question.round}/${question.maxRounds}` : "需求确认"}</div>
-                        <div className="text-xs font-semibold leading-5">{question.question}</div>
-                        <div className="mt-0.5 text-[10px] opacity-50">已填入推荐值，可按需修改；不重要的字段可以留空。</div>
-                    </div>
-                </div>
-                <div className="agent-question-fields px-3 py-2">
-                    {fields.map((field) => {
-                        const options = field.options || [];
-                        const custom = customFields[field.id] || values[field.id] === "other";
-                        return (
-                            <div className="agent-question-field" key={field.id}>
-                                <label className="agent-question-field-label" htmlFor={`agent-field-${field.id}`}>
-                                    {field.title}
-                                    {field.required ? <span className="ml-0.5 opacity-70">*</span> : null}
-                                </label>
-                                <div className="min-w-0 flex-1">
-                                    {field.type === "textarea" ? (
-                                        <textarea
-                                            id={`agent-field-${field.id}`}
-                                            rows={2}
-                                            value={values[field.id] || ""}
-                                            placeholder={field.placeholder}
-                                            disabled={disabled}
-                                            className="agent-question-input agent-question-textarea"
-                                            onChange={(event) => updateValue(field, event.target.value)}
-                                            onMouseDown={stop}
-                                            onPointerDown={stop}
-                                        />
-                                    ) : field.type === "text" ? (
-                                        <input
-                                            id={`agent-field-${field.id}`}
-                                            value={values[field.id] || ""}
-                                            placeholder={field.placeholder}
-                                            disabled={disabled}
-                                            className="agent-question-input"
-                                            onChange={(event) => updateValue(field, event.target.value)}
-                                            onMouseDown={stop}
-                                            onPointerDown={stop}
-                                        />
-                                    ) : (
-                                        <div className="agent-question-options" role="radiogroup" aria-label={field.title}>
-                                            {options.map((option) => {
-                                                const optionId = option.id || option.label;
-                                                const selected = values[field.id] === optionId;
-                                                return (
-                                                    <button
-                                                        key={optionId}
-                                                        type="button"
-                                                        disabled={disabled}
-                                                        aria-pressed={selected}
-                                                        className={`agent-question-chip${selected ? " is-selected" : ""}`}
-                                                        style={selected ? { background: theme.accent.primary, color: theme.accent.onPrimary } : { background: theme.toolbar.itemHover }}
-                                                        title={option.detail || option.label}
-                                                        onMouseDown={stop}
-                                                        onPointerDown={stop}
-                                                        onClick={(event) => {
-                                                            stop(event);
-                                                            updateValue(field, optionId);
-                                                        }}
-                                                    >
-                                                        {option.label}
-                                                    </button>
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-                                    {field.allowCustom && (custom || field.type === "text") ? (
-                                        <input
-                                            value={custom && values[field.id] !== "other" ? values[field.id] || "" : ""}
-                                            placeholder={field.placeholder || "输入自定义内容"}
-                                            disabled={disabled}
-                                            className="agent-question-input mt-1.5"
-                                            onChange={(event) => updateValue(field, event.target.value)}
-                                            onMouseDown={stop}
-                                            onPointerDown={stop}
-                                        />
-                                    ) : null}
-                                </div>
-                            </div>
-                        );
-                    })}
-                </div>
-                {validation ? <div className="agent-question-validation px-3 pb-1 text-[10px]">{validation}</div> : null}
-                <div className="agent-question-actions px-3 pb-2.5">
-                    <button
-                        type="button"
-                        disabled={disabled}
-                        className="agent-question-default"
-                        onMouseDown={stop}
-                        onPointerDown={stop}
-                        onClick={(event) => {
-                            stop(event);
-                            submitForm(true);
-                        }}
-                    >
-                        按推荐方案开始
-                    </button>
-                    <button
-                        type="button"
-                        disabled={disabled}
-                        className="agent-question-submit"
-                        style={{ background: theme.accent.primary, color: theme.accent.onPrimary }}
-                        onMouseDown={stop}
-                        onPointerDown={stop}
-                        onClick={(event) => {
-                            stop(event);
-                            submitForm();
-                        }}
-                    >
-                        确认并继续
-                    </button>
-                </div>
-            </div>
-        );
-    }
-
+    const scrollable = scrollEdges.above || scrollEdges.below;
     return (
-        <div className="agent-question-bar mx-3 mb-2 overflow-hidden rounded-xl" style={{ color: theme.node.text }}>
-            <div className="flex items-start gap-2 px-3 pt-2.5">
+        <div className="agent-question-bar mx-3 mb-2 rounded-xl" style={{ color: theme.node.text }} data-canvas-no-zoom data-canvas-wheel-scroll>
+            <div className="flex items-start gap-2 px-3 pt-2">
                 <HelpCircle className="mt-[1px] size-3.5 shrink-0" style={{ color: theme.accent.primary }} />
                 <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-[10px] opacity-55">{question.round && question.maxRounds ? `确认 ${question.round}/${question.maxRounds}` : "需要确认"}</div>
-                    <div className="text-xs font-semibold leading-5">{question.question}</div>
+                    <div className="flex flex-wrap items-center gap-x-2 text-[var(--fs-label)] opacity-55">
+                        <span>{question.round && question.maxRounds ? `确认 ${question.round}/${question.maxRounds}` : isForm ? "需求确认" : "需要确认"}</span>
+                        {scrollable ? <span>{scrollEdges.below ? "下方还有更多选项" : "已到表单底部"}</span> : null}
+                    </div>
+                    <div className="text-xs font-semibold leading-5 wrap-anywhere">{question.question}</div>
                 </div>
-            </div>
-            <div className="flex flex-wrap gap-2 px-3 pb-2 pt-2">
-                {question.options.map((option) => (
-                    <button
-                        key={option.label}
-                        type="button"
-                        disabled={disabled}
-                        title={option.detail || option.label}
-                        className="agent-question-choice max-w-full rounded-md border-0 px-3 py-1.5 text-left text-xs transition focus-visible:outline focus-visible:outline-2 disabled:cursor-not-allowed disabled:opacity-50"
-                        style={{ background: theme.toolbar.itemHover }}
-                        onMouseDown={stop}
-                        onPointerDown={stop}
-                        onClick={(event) => {
-                            stop(event);
-                            onAnswer(option.label);
-                        }}
-                    >
-                        <span className="block break-words font-medium">{option.label}</span>
-                        {option.detail ? <span className="mt-0.5 block break-words text-[10px] leading-4 opacity-60">{option.detail}</span> : null}
-                    </button>
-                ))}
-                <button
-                    type="button"
-                    disabled={disabled}
-                    title="使用安全默认方案继续"
-                    className="agent-question-default max-w-full rounded-md border-0 px-3 py-1.5 text-left text-xs font-medium transition focus-visible:outline focus-visible:outline-2 disabled:cursor-not-allowed disabled:opacity-50"
-                    style={{ background: theme.accent.primary, color: theme.accent.onPrimary }}
-                    onMouseDown={stop}
-                    onPointerDown={stop}
-                    onClick={(event) => {
-                        stop(event);
-                        onAnswer("直接开始");
-                    }}
-                >
-                    按默认方案开始
-                </button>
-            </div>
-            <div className="px-3 pb-2 text-[10px] opacity-50">{question.allowFreeform === false ? "请从上面选一项。" : "也可以在下方输入框里补充说明。"}</div>
-        </div>
-    );
-}
-/**
- * 场景起步胶囊：把「我大概想做 X」一步翻译成一组技能。
- * 两组来源，都不限剧典技能：
- *  1) 配方组——只读消费 GET /skills/presets（随二进制内置的手工策展配方）
- *  2) 常用组——用户已装（其中可含已收藏）及自建的技能，按常用度排序（含官方种子库与自定义）
- * 选择只作用于本会话；缺失的技能会持久安装到当前用户的技能库。
- * 挂上之后具体用哪张卡由 Agent 在任务里检索判断，胶囊只负责"把对的技能送到手边"。
- */
-export type AgentSceneBucket = {
-    key: string;
-    label: string;
-    presets: SkillPreset[];
-    skills: Skill[];
-};
-
-/** 场景分类：与 presets.json 的 scene 字段、技能的 tag 字段共用同一套 key。 */
-export const AGENT_SCENE_DEFS: Array<{ key: string; label: string; icon: typeof Sparkles }> = [
-    { key: "frequent", label: "我的常用", icon: Bookmark },
-    { key: "drama", label: "短剧故事", icon: Clapperboard },
-    { key: "ecommerce", label: "广告电商", icon: ShoppingBag },
-    { key: "creative", label: "视觉创意", icon: Palette },
-    { key: "social", label: "传播社媒", icon: Share2 },
-    { key: "others", label: "其他", icon: Shapes },
-];
-
-export function AgentSceneCapsules({
-    buckets,
-    installedIds,
-    theme,
-    disabled = false,
-    onPick,
-    onPickSkill,
-}: {
-    buckets: AgentSceneBucket[];
-    installedIds: Set<string>;
-    theme: (typeof canvasThemes)[keyof typeof canvasThemes];
-    disabled?: boolean;
-    onPick: (preset: SkillPreset) => void;
-    onPickSkill: (skill: Skill) => void;
-}) {
-    // 始终只占一排：默认显示场景分类，点某个场景后在同一排内就地切换内容。
-    const [activeKey, setActiveKey] = useState<string | null>(null);
-    const capsuleClass = "agent-scene-capsule shrink-0";
-    const stop = {
-        onMouseDown: (event: { stopPropagation(): void }) => event.stopPropagation(),
-        onPointerDown: (event: { stopPropagation(): void }) => event.stopPropagation(),
-    };
-    const visible = buckets.filter((bucket) => bucket.presets.length + bucket.skills.length > 0);
-    const active = activeKey ? visible.find((bucket) => bucket.key === activeKey) || null : null;
-    if (!visible.length) return null;
-    return (
-        <div className="agent-scene-capsules mx-3 mb-2 min-w-0" style={{ color: theme.node.text }}>
-            <div className="agent-scene-capsules-heading">
-                <Sparkles aria-hidden="true" />
-                <span>{active ? active.label : "技能组合推荐"}</span>
-            </div>
-            <div className="agent-scene-capsules-scroll thin-scrollbar flex gap-2 overflow-x-auto px-1 py-2">
-                {active ? (
-                    <>
-                        <button
-                            type="button"
-                            disabled={disabled}
-                            title="返回全部场景"
-                            className={capsuleClass}
-                            data-scene="back"
-                            {...stop}
-                            onClick={(event) => {
-                                event.stopPropagation();
-                                setActiveKey(null);
-                            }}
-                        >
-                            <ArrowLeft aria-hidden="true" />
-                            <span>全部场景</span>
+                {scrollable ? (
+                    <div className="agent-question-scroll-controls" role="group" aria-label="表单滚动">
+                        <button type="button" aria-label="向上查看表单" disabled={!scrollEdges.above} onClick={() => fieldsScrollRef.current?.scrollBy({ top: -Math.max(80, fieldsScrollRef.current.clientHeight * 0.8) })}>
+                            <ChevronUp className="size-3.5" />
                         </button>
-                        {active.presets.map((preset) => {
-                            const missing = preset.skillIds.filter((id) => !installedIds.has(id)).length;
-                            return (
-                                <button
-                                    key={preset.presetId}
-                                    type="button"
-                                    disabled={disabled}
-                                    title={preset.rationale}
-                                    className={capsuleClass}
-                                    data-scene={active.key}
-                                    {...stop}
-                                    onClick={(event) => {
-                                        event.stopPropagation();
-                                        onPick(preset);
-                                    }}
-                                >
-                                    <Layers3 aria-hidden="true" />
-                                    <span className="agent-scene-capsule-label">{preset.name}</span>
-                                    <span className="agent-scene-capsule-meta">{missing > 0 ? `${preset.skillIds.length} 技能 · ${missing} 待装` : `${preset.skillIds.length} 技能`}</span>
-                                </button>
-                            );
-                        })}
-                        {active.skills.map((skill) => {
-                            const owned = skill.isOwner ? "自建" : skill.isLike ? "已收藏" : installedIds.has(skill.skillId) ? "已装" : "待装";
-                            return (
-                                <button
-                                    key={skill.skillId}
-                                    type="button"
-                                    disabled={disabled}
-                                    title={skill.description}
-                                    className={capsuleClass}
-                                    data-scene={active.key}
-                                    {...stop}
-                                    onClick={(event) => {
-                                        event.stopPropagation();
-                                        onPickSkill(skill);
-                                    }}
-                                >
-                                    <Sparkles aria-hidden="true" />
-                                    <span className="agent-scene-capsule-label">{skill.skillName}</span>
-                                    <span className="agent-scene-capsule-meta">{owned}</span>
-                                </button>
-                            );
-                        })}
-                    </>
-                ) : (
-                    visible.map((bucket) => {
-                        const count = bucket.presets.length + bucket.skills.length;
-                        const Icon = AGENT_SCENE_DEFS.find((definition) => definition.key === bucket.key)?.icon || Shapes;
-                        return (
-                            <button
-                                key={bucket.key}
-                                type="button"
-                                disabled={disabled}
-                                title={`查看「${bucket.label}」下的技能组合`}
-                                className={capsuleClass}
-                                data-scene={bucket.key}
-                                {...stop}
-                                onClick={(event) => {
-                                    event.stopPropagation();
-                                    setActiveKey(bucket.key);
-                                }}
-                            >
-                                <Icon aria-hidden="true" />
-                                <span className="agent-scene-capsule-label">{bucket.label}</span>
-                                <span className="agent-scene-capsule-meta">{count} 项</span>
-                            </button>
-                        );
-                    })
-                )}
-            </div>
-            <p className="agent-scene-capsules-note">仅本会话生效 · 缺失技能将加入技能库 · Agent 按任务调用</p>
-        </div>
-    );
-}
-
-export function AgentChatComposer({
-    prompt,
-    attachments = [],
-    disabled,
-    sending,
-    running,
-    placeholder,
-    theme,
-    onPromptChange,
-    onSubmit,
-    onAddFiles,
-    onRemoveAttachment,
-    left,
-    submitAccessory,
-    onStop,
-    stopping,
-    references = [],
-    slashSkills,
-    includeAssetLibrary,
-}: {
-    prompt: string;
-    attachments?: CloudAgentChatAttachment[];
-    disabled?: boolean;
-    sending?: boolean;
-    running?: boolean;
-    placeholder: string;
-    theme: (typeof canvasThemes)[keyof typeof canvasThemes];
-    onPromptChange: (value: string) => void;
-    onSubmit: () => void;
-    onStop?: () => void | Promise<void>;
-    stopping?: boolean;
-    onAddFiles?: (files: FileList | File[] | null) => void | Promise<void>;
-    onRemoveAttachment?: (id: string) => void;
-    left?: ReactNode;
-    /** 发送按钮左侧的附属控件，例如上下文用量环。 */
-    submitAccessory?: ReactNode;
-    /** 供「@」插入的画布节点/素材/技能引用候选（可选，默认空，缺省时退化为普通输入框） */
-    references?: CanvasResourceReference[];
-    /** 供「/」弹出的技能候选（可选） */
-    slashSkills?: Skill[];
-    /** 是否在「@」候选里包含素材库资源 */
-    includeAssetLibrary?: boolean;
-}) {
-    const fileInputRef = useRef<HTMLInputElement>(null);
-    const [slash, setSlash] = useState<{ start: number; query: string } | null>(null);
-    const [slashIndex, setSlashIndex] = useState(0);
-    const [previewAttachment, setPreviewAttachment] = useState<CloudAgentChatAttachment | null>(null);
-    const [promptHeight, setPromptHeight] = useState(MIN_AGENT_PROMPT_HEIGHT);
-    const promptResizeRef = useRef<{ startY: number; startHeight: number } | null>(null);
-    const manualPromptHeightRef = useRef<number | null>(null);
-    const availableSlashSkills = slashSkills ?? [];
-    const slashCandidates = useMemo(() => {
-        const query = slash?.query.trim().toLocaleLowerCase() || "";
-        if (!query) return availableSlashSkills;
-        return availableSlashSkills.filter((skill) => `${skill.skillName} ${skill.description || ""}`.toLocaleLowerCase().includes(query));
-    }, [availableSlashSkills, slash?.query]);
-    const attachmentReferences = useMemo(() => agentAttachmentReferences(attachments), [attachments]);
-    const skillReferences = useMemo(() => buildSkillMentionReferences(availableSlashSkills), [availableSlashSkills]);
-    const composerReferences = useMemo(() => [...references, ...skillReferences, ...attachmentReferences].filter((reference, index, all) => all.findIndex((item) => item.id === reference.id) === index), [attachmentReferences, references, skillReferences]);
-    const canStop = Boolean(running && onStop);
-    const canSubmit = !disabled && !sending && Boolean(prompt.trim() || attachments.length);
-    const reducedMotion = useReducedMotion();
-    const activeSlashIndex = Math.min(Math.max(slashIndex, 0), Math.max(slashCandidates.length - 1, 0));
-
-    const handlePromptContentSizeChange = useCallback((naturalHeight: number) => {
-        const nextHeight = clampAgentPromptHeight(naturalHeight);
-        // 用户开始拖动后，面板高度由用户掌控；超出部分交给内部滚动区，
-        // 避免输入新内容时又把手动缩小的面板强行撑开。
-        setPromptHeight((currentHeight) => (manualPromptHeightRef.current === null ? nextHeight : currentHeight));
-    }, []);
-
-    useEffect(() => {
-        if (prompt.trim()) return;
-        manualPromptHeightRef.current = null;
-        setPromptHeight(MIN_AGENT_PROMPT_HEIGHT);
-    }, [prompt]);
-
-    const startPromptResize = (event: ReactPointerEvent<HTMLButtonElement>) => {
-        if (disabled) return;
-        event.preventDefault();
-        manualPromptHeightRef.current = promptHeight;
-        promptResizeRef.current = { startY: event.clientY, startHeight: promptHeight };
-        event.currentTarget.setPointerCapture(event.pointerId);
-    };
-
-    const resizePrompt = (event: ReactPointerEvent<HTMLButtonElement>) => {
-        const resize = promptResizeRef.current;
-        if (!resize) return;
-        setPromptHeight(clampAgentPromptHeight(resize.startHeight + resize.startY - event.clientY));
-    };
-
-    const finishPromptResize = (event?: ReactPointerEvent<HTMLButtonElement>) => {
-        promptResizeRef.current = null;
-        if (event?.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
-    };
-
-    const resizePromptByKeyboard = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-        event.preventDefault();
-        manualPromptHeightRef.current = promptHeight;
-        setPromptHeight(clampAgentPromptHeight(promptHeight + (event.key === "ArrowUp" ? 20 : -20)));
-    };
-
-    // 在输入值末尾检测「/ 或 、+ 关键词」打开技能候选：中文输入法下 "/" 会打成 "、"，两者等价，且都必须紧跟行首或空白，避免中文顿号误触发。选中后写入稳定 token，编辑器再把它渲染为技能 chip。
-    const handlePromptChange = (value: string) => {
-        onPromptChange(value);
-        const match = /(^|\s)[/、]([^\s/、]*)$/.exec(value);
-        if (match && availableSlashSkills.length) {
-            const next = { start: match.index + match[1].length, query: match[2] };
-            setSlash((current) => (current && current.start === next.start && current.query === next.query ? current : next));
-            setSlashIndex(0);
-        } else if (slash) {
-            setSlash(null);
-        }
-    };
-
-    const applySlashSkill = (skill: Skill) => {
-        const token = `@[skill:${skill.skillId}] `;
-        // 触发符 "/" 与 "、" 都是单字符，替换长度固定为 1。
-        const next = slash ? `${prompt.slice(0, slash.start)}${token}${prompt.slice(slash.start + 1 + slash.query.length)}` : prompt ? `${prompt.replace(/\s+$/u, "")} ${token}` : token;
-        setSlash(null);
-        setSlashIndex(0);
-        onPromptChange(next);
-    };
-
-    // slash 菜单的键盘控制在 capture 阶段拦截（contentEditable/textarea 内部先消费 Enter，外层冒泡拿不到）
-    const handleSlashKeyCapture = (event: ReactKeyboardEvent) => {
-        if (!slash || !slashCandidates.length) return;
-        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-        if (event.key === "ArrowDown") {
-            event.preventDefault();
-            event.stopPropagation();
-            setSlashIndex((index) => Math.min(index + 1, slashCandidates.length - 1));
-        } else if (event.key === "ArrowUp") {
-            event.preventDefault();
-            event.stopPropagation();
-            setSlashIndex((index) => Math.max(index - 1, 0));
-        } else if (event.key === "Enter" || event.key === "Tab") {
-            event.preventDefault();
-            event.stopPropagation();
-            applySlashSkill(slashCandidates[activeSlashIndex]);
-        } else if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            setSlash(null);
-        }
-    };
-
-    // 保留粘贴图片成附件（contentEditable 模式内部会把粘贴转纯文本，capture 阶段先拦截图片）
-    const handlePasteCapture = (event: ReactClipboardEvent) => {
-        if (!onAddFiles) return;
-        const images = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"));
-        if (!images.length) return;
-        event.preventDefault();
-        event.stopPropagation();
-        void onAddFiles(images);
-    };
-
-    const insertAttachmentMention = (item: CloudAgentChatAttachment) => {
-        const token = `@[attachment:${item.id}] `;
-        if (prompt.includes(`@[attachment:${item.id}]`)) return;
-        onPromptChange(prompt ? `${prompt.replace(/\s+$/u, "")} ${token}` : token);
-    };
-
-    return (
-        <div className="agent-composer-wrap min-w-0 shrink-0" onWheelCapture={(event) => event.stopPropagation()}>
-            <div
-                className="agent-composer-surface group/composer relative transition-[background-color,box-shadow] duration-200"
-                style={{
-                    color: theme.accent.primary,
-                }}
-            >
-                {sending && !reducedMotion ? <WorkingGlow active color={theme.accent.primary} radius={22} /> : null}
-                {attachments.length ? (
-                    <div className="thin-scrollbar mb-2 flex gap-2 overflow-x-auto pb-1">
-                        {attachments.map((item, index) => (
-                            <div key={item.id} className="group relative w-20 shrink-0">
-                                <button
-                                    type="button"
-                                    className="relative block size-20 overflow-hidden rounded-lg"
-                                    title="点击放大预览"
-                                    aria-label={`预览 ${item.name || `图片${index + 1}`}`}
-                                    onClick={() => setPreviewAttachment(item)}
-                                    onDoubleClick={() => setPreviewAttachment(item)}
-                                >
-                                    <img src={item.url} alt={item.name} className="size-full object-cover" />
-                                </button>
-                                <div className="mt-1 flex min-w-0 items-center justify-between gap-1">
-                                    <button type="button" className="flex min-w-0 items-center gap-0.5 truncate text-[var(--fs-tiny)] opacity-80 hover:opacity-100" title={`插入 @图片${index + 1}`} onClick={() => insertAttachmentMention(item)}>
-                                        <AtSign className="size-2.5 shrink-0" />
-                                        <span className="truncate">图片{index + 1}</span>
-                                    </button>
-                                    {onRemoveAttachment ? (
-                                        <button
-                                            type="button"
-                                            className="grid size-4 shrink-0 place-items-center rounded-full opacity-70 hover:opacity-100"
-                                            style={{ background: theme.toolbar.panel, color: theme.node.text }}
-                                            onClick={() => onRemoveAttachment(item.id)}
-                                            aria-label="移除图片"
-                                        >
-                                            <X className="size-3" />
-                                        </button>
-                                    ) : null}
-                                </div>
-                            </div>
-                        ))}
+                        <button type="button" aria-label="向下查看更多选项" disabled={!scrollEdges.below} onClick={() => fieldsScrollRef.current?.scrollBy({ top: Math.max(80, fieldsScrollRef.current.clientHeight * 0.8) })}>
+                            <ChevronDown className="size-3.5" />
+                        </button>
                     </div>
                 ) : null}
-                <div className="relative" onKeyDownCapture={handleSlashKeyCapture} onPasteCapture={handlePasteCapture}>
-                    <button
-                        type="button"
-                        role="separator"
-                        aria-orientation="horizontal"
-                        aria-label="调整提示词面板高度"
-                        aria-valuemin={MIN_AGENT_PROMPT_HEIGHT}
-                        aria-valuemax={MAX_AGENT_PROMPT_HEIGHT}
-                        aria-valuenow={promptHeight}
-                        className="agent-composer-resize-handle"
-                        style={{ color: theme.node.muted }}
-                        onPointerDown={startPromptResize}
-                        onPointerMove={resizePrompt}
-                        onPointerUp={finishPromptResize}
-                        onPointerCancel={finishPromptResize}
-                        onKeyDown={resizePromptByKeyboard}
-                    >
-                        <span />
-                    </button>
-                    <div className="agent-composer-prompt-scroll" style={{ height: promptHeight }}>
-                        <CanvasResourceMentionTextarea
-                            value={prompt}
-                            references={composerReferences}
-                            includeAssetLibrary={includeAssetLibrary}
-                            sendOnEnter={canSubmit ? "both" : false}
-                            disabled={disabled}
-                            onChange={handlePromptChange}
-                            onSubmit={() => {
-                                if (canSubmit) onSubmit();
-                            }}
-                            onContentSizeChange={handlePromptContentSizeChange}
-                            className="w-full resize-none border-0 bg-transparent px-1 py-1 text-sm leading-5 outline-none placeholder:opacity-45"
-                            containerClassName="min-h-[60px] h-full"
-                            style={{ color: theme.node.text }}
-                            placeholder={placeholder}
-                            aria-label="Agent 输入"
-                        />
-                    </div>
-                    {slash && slashCandidates.length ? (
-                        <div
-                            data-agent-slash-menu
-                            className="absolute bottom-full left-0 z-[var(--z-toolbar)] mb-2 w-full max-w-xs overflow-hidden rounded-2xl p-1.5 shadow-2xl"
-                            style={{ background: theme.toolbar.panel, boxShadow: `0 18px 44px ${theme.spatial.shadow}` }}
-                            onMouseDown={(event) => event.preventDefault()}
-                        >
-                            {slashCandidates.map((skill, index) => (
-                                <button
-                                    key={skill.skillId}
-                                    type="button"
-                                    className="flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs"
-                                    style={{ background: index === activeSlashIndex ? theme.toolbar.itemHover : "transparent", color: theme.node.text }}
-                                    onMouseEnter={() => setSlashIndex(index)}
-                                    onClick={() => applySlashSkill(skill)}
-                                >
-                                    <Sparkles className="size-3.5 shrink-0 opacity-70" />
-                                    <span className="min-w-0 truncate font-medium">{skill.skillName}</span>
-                                    {skill.description ? <span className="min-w-0 flex-1 truncate opacity-50">{skill.description}</span> : null}
-                                </button>
-                            ))}
-                        </div>
-                    ) : null}
-                </div>
-                <div className="agent-composer-toolbar mt-2">
-                    <div className="agent-composer-controls flex min-w-0 items-center gap-1">
-                        {onAddFiles ? (
-                            <>
-                                <input
-                                    ref={fileInputRef}
-                                    hidden
-                                    type="file"
-                                    accept="image/*"
-                                    multiple
-                                    onChange={(event) => {
-                                        void onAddFiles(event.target.files);
-                                        event.target.value = "";
-                                    }}
+            </div>
+            <div ref={fieldsScrollRef} className="agent-question-scroll" tabIndex={0} role="region" aria-label={isForm ? "需求确认表单内容" : "确认选项"} onScroll={updateScrollEdges} data-canvas-wheel-scroll>
+                <div ref={fieldsContentRef}>
+                    {isForm ? (
+                        <>
+                            <div className="px-3 pt-2 text-[var(--fs-label)] opacity-50">已填入推荐值，可按需修改；不重要的字段可以留空。</div>
+                            <div className="agent-question-fields px-3 py-2">
+                                {orderedFields.map((field, index) => {
+                                    const options = field.options || [];
+                                    const custom = customFields[field.id] || values[field.id] === "other";
+                                    const sectionTitle = field.section && field.section !== orderedFields[index - 1]?.section ? field.section : "";
+                                    return (
+                                        <Fragment key={field.id}>
+                                            {sectionTitle ? <div className="agent-question-section">{sectionTitle}</div> : null}
+                                            <div className="agent-question-field" data-agent-field-id={field.id}>
+                                                <label className="agent-question-field-label" htmlFor={`agent-field-${field.id}`}>
+                                                    {field.title}
+                                                    {field.required ? <span className="ml-0.5 opacity-70">*</span> : null}
+                                                </label>
+                                                <div className="min-w-0 flex-1">
+                                                    {field.type === "textarea" ? (
+                                                        <textarea
+                                                            id={`agent-field-${field.id}`}
+                                                            rows={2}
+                                                            value={values[field.id] || ""}
+                                                            placeholder={field.placeholder}
+                                                            disabled={disabled}
+                                                            className="agent-question-input agent-question-textarea"
+                                                            onChange={(event) => updateValue(field, event.target.value)}
+                                                            onMouseDown={stop}
+                                                            onPointerDown={stop}
+                                                        />
+                                                    ) : field.type === "text" ? (
+                                                        <input
+                                                            id={`agent-field-${field.id}`}
+                                                            value={values[field.id] || ""}
+                                                            placeholder={field.placeholder}
+                                                            disabled={disabled}
+                                                            className="agent-question-input"
+                                                            onChange={(event) => updateValue(field, event.target.value)}
+                                                            onMouseDown={stop}
+                                                            onPointerDown={stop}
+                                                        />
+                                                    ) : (
+                                                        <div className="agent-question-options" role={field.type === "multi_select" ? "group" : "radiogroup"} aria-label={field.title}>
+                                                            {options.map((option) => {
+                                                                const optionId = option.id || option.label;
+                                                                const selectedValues = values[field.id];
+                                                                const selected = field.type === "multi_select" ? Array.isArray(selectedValues) && selectedValues.includes(optionId) : selectedValues === optionId;
+                                                                return (
+                                                                    <button
+                                                                        key={optionId}
+                                                                        type="button"
+                                                                        disabled={disabled}
+                                                                        aria-pressed={selected}
+                                                                        className={`agent-question-chip${selected ? " is-selected" : ""}`}
+                                                                        style={selected ? { background: theme.accent.primary, color: theme.accent.onPrimary } : { background: theme.toolbar.itemHover }}
+                                                                        title={option.detail || option.label}
+                                                                        onMouseDown={stop}
+                                                                        onPointerDown={stop}
+                                                                        onClick={(event) => {
+                                                                            stop(event);
+                                                                            updateValue(field, optionId);
+                                                                        }}
+                                                                    >
+                                                                        {option.label}
+                                                                    </button>
+                                                                );
+                                                            })}
+                                                        </div>
+                                                    )}
+                                                    {field.allowCustom && (custom || field.type === "text") ? (
+                                                        <input
+                                                            value={custom && values[field.id] !== "other" ? values[field.id] || "" : ""}
+                                                            placeholder={field.placeholder || "输入自定义内容"}
+                                                            disabled={disabled}
+                                                            className="agent-question-input mt-2"
+                                                            onChange={(event) => updateValue(field, event.target.value)}
+                                                            onMouseDown={stop}
+                                                            onPointerDown={stop}
+                                                        />
+                                                    ) : null}
+                                                </div>
+                                            </div>
+                                        </Fragment>
+                                    );
+                                })}
+                            </div>
+                            <div className="agent-question-field px-3 pb-2">
+                                <label className="agent-question-field-label" htmlFor="agent-question-additional-notes">
+                                    补充说明
+                                </label>
+                                <textarea
+                                    id="agent-question-additional-notes"
+                                    rows={2}
+                                    value={additionalNotes}
+                                    placeholder="还有需要特别说明的场景、人物、节奏或限制吗？"
+                                    disabled={disabled}
+                                    className="agent-question-input agent-question-textarea"
+                                    onChange={(event) => setAdditionalNotes(event.target.value)}
+                                    onMouseDown={stop}
+                                    onPointerDown={stop}
                                 />
-                                <Tooltip title="上传图片">
-                                    <Button
-                                        type="text"
-                                        shape="circle"
-                                        className="!h-8 !w-8 !min-w-8 !transition-transform hover:!scale-105 active:!scale-95"
-                                        disabled={sending}
-                                        style={{ color: theme.node.muted }}
-                                        icon={<ImagePlus className="size-4" />}
-                                        onClick={() => fileInputRef.current?.click()}
-                                    />
-                                </Tooltip>
-                            </>
-                        ) : null}
-                        {left}
-                    </div>
-                    <div className="agent-composer-submit flex items-center gap-2">
-                        {submitAccessory}
-                        {canStop ? (
-                            <motion.button
-                                type="button"
-                                disabled={stopping}
-                                aria-label="停止本轮"
-                                title="停止当前 Agent 运行"
-                                onClick={() => void onStop?.()}
-                                whileHover={!reducedMotion && !stopping ? { scale: 1.06, y: -1 } : undefined}
-                                whileTap={!reducedMotion && !stopping ? { scale: 0.9, y: 1 } : undefined}
-                                animate={stopping && !reducedMotion ? { scale: [1, 0.94, 1] } : { scale: 1 }}
-                                transition={{ type: "spring", stiffness: 420, damping: 24 }}
-                                className="grid size-7 shrink-0 place-items-center rounded-full p-0 outline-none transition-[background-color,box-shadow,color,transform] duration-200 focus-visible:ring-2 focus-visible:ring-current/35 disabled:cursor-not-allowed"
-                                style={{ background: theme.accent.danger, color: theme.accent.onPrimary }}
-                            >
-                                {stopping ? <LoaderCircle className="size-4 animate-spin" /> : <Square className="size-3.5" fill="currentColor" />}
-                            </motion.button>
-                        ) : null}
-                        <motion.button
-                            type="button"
-                            disabled={!canSubmit}
-                            aria-label={sending ? "发送中" : canStop ? "插话" : "发送"}
-                            title={canStop ? "插话：Agent 下一次开口时看到它" : "点击发送；Enter 或 ⌘/Ctrl+Enter 发送"}
-                            onClick={() => onSubmit()}
-                            whileHover={canSubmit && !reducedMotion ? { scale: 1.06, y: -1 } : undefined}
-                            whileTap={canSubmit && !reducedMotion ? { scale: 0.9, y: 1 } : undefined}
-                            animate={stopping && !reducedMotion ? { scale: [1, 0.94, 1] } : { scale: 1, rotate: 0 }}
-                            transition={sending && !reducedMotion ? { duration: 0.42, ease: "easeOut" } : { type: "spring", stiffness: 420, damping: 24 }}
-                            data-icon-only
-                            className="agent-composer-send grid size-7 shrink-0 place-items-center rounded-full p-0 outline-none transition-[background-color,box-shadow,color,transform] duration-200 focus-visible:ring-2 focus-visible:ring-current/35 disabled:cursor-not-allowed"
-                            style={{
-                                background: canSubmit || sending ? theme.accent.primary : theme.spatial.surface,
-                                color: canSubmit || sending ? theme.accent.onPrimary : theme.node.muted,
-                            }}
-                        >
-                            <motion.span
-                                key={stopping ? "stopping" : sending ? "sending" : "ready"}
-                                initial={reducedMotion ? false : { opacity: 0, scale: 0.65, rotate: sending ? -25 : 25 }}
-                                animate={{ opacity: 1, scale: 1, rotate: 0 }}
-                                transition={{ duration: reducedMotion ? 0 : 0.18, ease: "easeOut" }}
-                                className="grid place-items-center"
-                            >
-                                {sending ? <LoaderCircle className="size-3.5 animate-spin" /> : <ArrowUp className="size-3.5" />}
-                            </motion.span>
-                        </motion.button>
-                    </div>
+                            </div>
+                        </>
+                    ) : (
+                        <div className="agent-question-choices px-3 py-2">
+                            <AgentReplyOptionCards
+                                label={question.question}
+                                disabled={disabled}
+                                options={question.options.map((option, index) => ({ marker: String(index + 1), title: option.label, detail: option.detail, text: option.label }))}
+                                onSelect={(option) => onAnswer(option.text)}
+                            />
+                        </div>
+                    )}
                 </div>
             </div>
-            {previewAttachment ? <AgentImagePreview attachment={previewAttachment} onClose={() => setPreviewAttachment(null)} /> : null}
+            <div>
+                {isForm && validation ? (
+                    <div className="agent-question-validation px-3 pb-1 text-[var(--fs-label)]" role="alert">
+                        {validation}
+                    </div>
+                ) : null}
+                <div className="agent-question-actions px-3 pb-2">
+                    {isForm ? (
+                        <>
+                            <button
+                                type="button"
+                                disabled={disabled}
+                                className="agent-question-default"
+                                onMouseDown={stop}
+                                onPointerDown={stop}
+                                onClick={(event) => {
+                                    stop(event);
+                                    submitForm(true);
+                                }}
+                            >
+                                按推荐方案开始
+                            </button>
+                            <button
+                                type="button"
+                                disabled={disabled}
+                                className="agent-question-submit"
+                                style={{ background: theme.accent.primary, color: theme.accent.onPrimary }}
+                                onMouseDown={stop}
+                                onPointerDown={stop}
+                                onClick={(event) => {
+                                    stop(event);
+                                    submitForm();
+                                }}
+                            >
+                                确认并继续
+                            </button>
+                        </>
+                    ) : (
+                        <>
+                            <span className="mr-auto text-[var(--fs-label)] opacity-50">{question.allowFreeform === false ? "请从上面选一项。" : "也可以在下方输入框里补充说明。"}</span>
+                            <button
+                                type="button"
+                                disabled={disabled}
+                                title="使用安全默认方案继续"
+                                className="agent-question-default max-w-full rounded-md border-0 px-3 py-2 text-left text-xs font-medium transition focus-visible:outline focus-visible:outline-2 disabled:cursor-not-allowed disabled:opacity-50"
+                                style={{ background: theme.accent.primary, color: theme.accent.onPrimary }}
+                                onMouseDown={stop}
+                                onPointerDown={stop}
+                                onClick={(event) => {
+                                    stop(event);
+                                    onAnswer("直接开始");
+                                }}
+                            >
+                                按默认方案开始
+                            </button>
+                        </>
+                    )}
+                </div>
+            </div>
         </div>
     );
 }
@@ -1711,7 +1581,7 @@ export function AgentPanelTabs<T extends string>({
                             type="button"
                             role="tab"
                             aria-selected={value === item.value}
-                            className={`inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md px-1.5 transition-colors ${value === item.value ? "font-medium" : "font-normal"}`}
+                            className={`inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-md px-2 transition-colors ${value === item.value ? "font-medium" : "font-normal"}`}
                             style={{ background: value === item.value ? theme.node.fill : "transparent", color: value === item.value ? theme.node.text : theme.node.muted, boxShadow: value === item.value ? `0 2px 8px ${theme.spatial.shadow}` : "none" }}
                             onClick={() => onChange(item.value)}
                         >
@@ -1728,7 +1598,7 @@ export function AgentPanelTabs<T extends string>({
 }
 
 /**
- * 时间线标记：图标由调用方给（系统行给 Sparkles、错误与审批给 CircleAlert…），不再有默认
+ * 时间线标记：图标由调用方给（系统行给 Info、错误与审批给 CircleAlert…），不再有默认
  * 的模型品牌 glyph —— 那个圆环标志会被读成"这条是模型/OpenAI 出品"，与它实际表达的
  * "这是谁的一行"无关。
  */
@@ -1747,40 +1617,16 @@ function AgentMessageAttachments({ attachments }: { attachments: CloudAgentChatA
     const [preview, setPreview] = useState<CloudAgentChatAttachment | null>(null);
     return (
         <>
-            <div className="mt-2 grid grid-cols-3 gap-1.5">
+            <div className="mt-2 grid grid-cols-3 gap-2">
                 {attachments.map((item) => (
                     <button key={item.id} type="button" className="group relative overflow-hidden rounded-lg" onClick={() => setPreview(item)} onDoubleClick={() => setPreview(item)} aria-label={`查看图片 ${item.name}`}>
-                        <img src={item.url} alt={item.name} className="aspect-square w-full object-cover transition-transform group-hover:scale-105" />
+                        <img src={item.url} alt={item.name} className="aspect-square w-full object-cover transition-opacity duration-150 group-hover:opacity-90" />
                     </button>
                 ))}
             </div>
             {preview ? <AgentImagePreview attachment={preview} onClose={() => setPreview(null)} /> : null}
         </>
     );
-}
-
-export function AgentImagePreview({ attachment, onClose }: { attachment: CloudAgentChatAttachment; onClose: () => void }) {
-    return (
-        <div className="fixed inset-0 z-[var(--z-dialog-popover)] grid place-items-center bg-black/80 p-6" role="dialog" aria-label={attachment.name} onClick={onClose}>
-            <img src={attachment.url} alt={attachment.name} className="max-h-[90vh] max-w-[92vw] rounded-xl object-contain shadow-2xl" onClick={(event) => event.stopPropagation()} />
-            <button type="button" className="absolute right-5 top-5 rounded-full bg-black/60 p-2 text-white" onClick={onClose} aria-label="关闭图片预览">
-                <X className="size-5" />
-            </button>
-        </div>
-    );
-}
-
-function agentAttachmentReferences(attachments: CloudAgentChatAttachment[]): CanvasResourceReference[] {
-    return attachments.map((item, index) => ({
-        id: `attachment:${item.id}`,
-        nodeId: "",
-        kind: "image",
-        label: `图片${index + 1}`,
-        title: item.name || `图片${index + 1}`,
-        previewUrl: item.url,
-        active: true,
-        mentionToken: `@[attachment:${item.id}]`,
-    }));
 }
 
 function toolCardState(title: string, text: string, detail?: unknown) {

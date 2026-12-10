@@ -6,11 +6,11 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"infinite-canvas/backend/internal/prompts"
+	"yingce/backend/internal/prompts"
 )
 
 const (
-	cloudAgentCompilerVersion  = "cloud-agent-policy-compiler/v4"
+	cloudAgentCompilerVersion  = "cloud-agent-policy-compiler/v6"
 	cloudAgentDefaultReasoning = "off"
 )
 
@@ -27,52 +27,6 @@ type cloudAgentPolicySnapshot struct {
 	CompilerVersion      string `json:"compilerVersion"`
 	ProfileRevision      string `json:"profileRevision,omitempty"`
 	ProfileHash          string `json:"profileHash,omitempty"`
-	// SystemSegments 记录编译出来的系统提示由哪些块组成。压力读数把它摊开上报，
-	// 排查时不必再从提示词正文反推"系统提示里谁是画布摘要、谁是个人记忆"。
-	SystemSegments []cloudAgentContextSegment `json:"systemSegments,omitempty"`
-}
-
-// cloudAgentContextSegment 是系统提示里的一块（编译期按写入顺序量出来的）。
-type cloudAgentContextSegment struct {
-	Key    string `json:"key"`
-	Label  string `json:"label"`
-	Bytes  int    `json:"bytes"`
-	Tokens int    `json:"tokens"`
-	// ScaledTokens 是按上游实测锚点比例校准后的读数；没有锚点时与 Tokens 相同。
-	ScaledTokens int `json:"scaledTokens,omitempty"`
-}
-
-// cloudAgentSegmentRecorder 在编译系统提示时逐块量尺寸：它只记录"上一次标记之后追加了
-// 多少字节"，因此分段合计与最终 system 正文逐字节一致（含块之间的标题与分隔符）。
-type cloudAgentSegmentRecorder struct {
-	segments []cloudAgentContextSegment
-	last     int
-}
-
-func (r *cloudAgentSegmentRecorder) mark(builder *strings.Builder, key, label string) {
-	end := builder.Len()
-	if size := end - r.last; size > 0 {
-		text := builder.String()[r.last:end]
-		r.segments = append(r.segments, cloudAgentContextSegment{Key: key, Label: label, Bytes: size, Tokens: estimateCloudAgentTokens([]byte(text))})
-	}
-	r.last = end
-}
-
-// cloudAgentRecordSystemSegment 登记"编译之后"追加进系统提示的块（当前是个人记忆索引），
-// 让分段合计与实际 system 桶一致；同 key 重复调用只保留最新一次，因此它既能在创建运行时
-// 登记，也能在每一步幂等补登记。
-func cloudAgentRecordSystemSegment(policy *cloudAgentPolicySnapshot, key, label, text string) {
-	if policy == nil || strings.TrimSpace(text) == "" {
-		return
-	}
-	segment := cloudAgentContextSegment{Key: key, Label: label, Bytes: len(text), Tokens: estimateCloudAgentTokens([]byte(text))}
-	for index := range policy.SystemSegments {
-		if policy.SystemSegments[index].Key == key {
-			policy.SystemSegments[index] = segment
-			return
-		}
-	}
-	policy.SystemSegments = append(policy.SystemSegments, segment)
 }
 
 type cloudAgentProfileSnapshot struct {
@@ -83,13 +37,33 @@ type cloudAgentProfileSnapshot struct {
 
 func cloudAgentReasoningMode(req CloudAgentRequest) string {
 	mode := strings.ToLower(strings.TrimSpace(req.ReasoningMode))
-	if mode == "off" || mode == "auto" || mode == "deep" {
+	if validCloudAgentReasoningMode(mode) {
 		return mode
 	}
 	return cloudAgentDefaultReasoning
 }
 
-func cloudAgentReasoningEnabled(mode string) bool { return mode == "auto" || mode == "deep" }
+func validCloudAgentReasoningMode(mode string) bool {
+	return isThinkingLevel(mode) || mode == ThinkingIntentAuto || mode == ThinkingIntentDeep
+}
+
+func cloudAgentReasoningEnabled(mode string) bool {
+	return validCloudAgentReasoningMode(mode) && mode != ThinkingLevelOff
+}
+
+// cloudAgentThinkingLevel 把运行策略的思考意图转成任务的 thinkingLevel：
+// off = 关闭（不能关闭的模型降到最低档），auto = 模型默认，deep = 模型支持的最高档（不含 max）。
+// 显式档位原样交给模型能力解析，不能退回 SDK 的默认 medium。
+// forceOff 用于空输出/超时升级重试：同样发 off，由模型能力决定能否真的关闭。
+func cloudAgentThinkingLevel(mode string, forceOff bool) string {
+	if forceOff {
+		return ThinkingLevelOff
+	}
+	if validCloudAgentReasoningMode(mode) {
+		return mode
+	}
+	return ThinkingLevelOff
+}
 
 func cloudAgentCapabilityGuide() string {
 	var b strings.Builder
@@ -101,6 +75,9 @@ func cloudAgentCapabilityGuide() string {
 		b.WriteString(descriptor.Type)
 		b.WriteString("）：")
 		b.WriteString(descriptor.Purpose)
+		if variant := descriptor.Variant; variant != nil {
+			fmt.Fprintf(&b, " 画布识别：type=%s 且 workflowKind=%s，读取结果 kind=%s；不能用 add_node 新建。", variant.BaseType, variant.WorkflowKind, descriptor.Type)
+		}
 		if len(descriptor.GoodFor) > 0 {
 			b.WriteString(" 适合：")
 			b.WriteString(strings.Join(descriptor.GoodFor, "、"))
@@ -130,20 +107,8 @@ func cloudAgentCapabilityGuide() string {
 	return b.String()
 }
 
-// cloudAgentSkillManifestDescription bounds the system prompt: the description
-// is author-supplied public metadata, so it is trimmed and capped before it
-// enters the compiled policy.
-func cloudAgentSkillManifestDescription(description string) string {
-	const maxRunes = 500
-	trimmed := strings.TrimSpace(description)
-	if utf8.RuneCountInString(trimmed) <= maxRunes {
-		return trimmed
-	}
-	runes := []rune(trimmed)
-	return strings.TrimSpace(string(runes[:maxRunes])) + "…"
-}
-
-func compileCloudAgentPolicies(req CloudAgentRequest, skills []cloudAgentSkill, canvasSummary string, profile cloudAgentProfileSnapshot, anchors ...cloudAgentCreativeAnchor) (string, cloudAgentPolicySnapshot, error) {
+// compileCloudAgentPolicies 编译行为合同、能力速查和本轮执行事实。
+func compileCloudAgentPolicies(req CloudAgentRequest, agentName string, canvasSummary string, profile cloudAgentProfileSnapshot, anchors ...cloudAgentCreativeAnchor) (string, cloudAgentPolicySnapshot, error) {
 	system, media, err := prompts.LoadAgentPolicies()
 	if err != nil {
 		return "", cloudAgentPolicySnapshot{}, err
@@ -158,18 +123,13 @@ func compileCloudAgentPolicies(req CloudAgentRequest, skills []cloudAgentSkill, 
 		ProfileRevision: profile.Revision, ProfileHash: profile.Hash,
 	}
 	var b strings.Builder
-	var recorder cloudAgentSegmentRecorder
 	b.WriteString(system.Text)
 	b.WriteString("\n\n")
-	recorder.mark(&b, "policy", "系统行为策略")
-	b.WriteString(media.Text)
-	b.WriteString("\n\n")
-	recorder.mark(&b, "mediaPolicy", "媒体策略")
 	b.WriteString(cloudAgentCapabilityGuide())
-	recorder.mark(&b, "capabilities", "节点能力与选型")
 	// Behavior belongs to versioned policies; the compiler only projects facts.
 	context := map[string]any{
 		"source": "server_snapshot", "permissionMode": req.PermissionMode,
+		"agentIdentity": map[string]string{"name": firstNonEmpty(strings.TrimSpace(agentName), defaultCanvasAppearance().AgentName)},
 		"reasoningMode": mode,
 		"budget": map[string]any{
 			"maxCredits": req.Budget.MaxCredits, "maxSteps": cloudAgentStepLimit(req),
@@ -188,11 +148,6 @@ func compileCloudAgentPolicies(req CloudAgentRequest, skills []cloudAgentSkill, 
 		// User intent remains in user messages, never frozen into system context.
 		context["referenceCandidates"] = anchors[0].ReferenceAssets
 	}
-	manifests := make([]map[string]any, 0, len(skills))
-	for _, skill := range skills {
-		manifests = append(manifests, map[string]any{"skillId": skill.ID, "name": skill.Name, "description": cloudAgentSkillManifestDescription(skill.Description), "version": skill.Version, "hash": skill.Hash, "entryPath": cloudAgentSkillEntryPath, "files": cloudAgentSkillPaths(skill)})
-	}
-	context["skills"] = manifests
 	layers := make([]map[string]any, 0, len(profile.Layers))
 	for _, layer := range profile.Layers {
 		layers = append(layers, map[string]any{"scope": layer.Scope, "revision": layer.Revision, "hash": layer.Hash, "characters": utf8.RuneCountInString(layer.Content)})
@@ -204,8 +159,6 @@ func compileCloudAgentPolicies(req CloudAgentRequest, skills []cloudAgentSkill, 
 	}
 	b.WriteString("\n\n本轮执行上下文：\n")
 	b.Write(encoded)
-	recorder.mark(&b, "execution", "本轮执行上下文（事实快照）")
-	snapshot.SystemSegments = recorder.segments
 	text := strings.TrimSpace(b.String())
 	if text == "" {
 		return "", cloudAgentPolicySnapshot{}, fmt.Errorf("compiled Agent policy is empty")

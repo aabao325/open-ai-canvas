@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"infinite-canvas/backend/internal/model"
+	"yingce/backend/internal/model"
 )
 
 func TestCloudAgentCanvasArgumentFeedbackIdentifiesFailingOperation(t *testing.T) {
@@ -126,7 +126,7 @@ func TestCloudAgentMediaAdmissionReportsTaskBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	args.SnapshotHash, args.DraftRunID = cloudAgentMediaContentHash(doc), "current-run"
-	_, _, _, err := cloudAgentMediaDocument(s.repo, "user", "agent-canvas", args)
+	_, _, _, err := cloudAgentMediaDocument(s.repo, "user", "agent-canvas", &args)
 	if err == nil {
 		t.Fatal("existing task overwritten")
 	}

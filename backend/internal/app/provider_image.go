@@ -15,10 +15,13 @@ import (
 	"strconv"
 	"strings"
 
-	"infinite-canvas/backend/internal/model"
+	"yingce/backend/internal/model"
 )
 
 func runImageTask(ctx context.Context, input canvasGenerationInput) (map[string]interface{}, error) {
+	if err := validateSeedream55Input(input); err != nil {
+		return nil, err
+	}
 	if input.Config.InterfaceType == string(model.ChannelInterfaceOpenAIImage) {
 		if err := validateOpenAIImageInput(input); err != nil {
 			return nil, err
@@ -55,8 +58,8 @@ func runImageTask(ctx context.Context, input canvasGenerationInput) (map[string]
 		writeField(writer, "model", input.Config.Model)
 		writeField(writer, "prompt", withSystemPrompt(input.Config, input.Prompt))
 		writeField(writer, "n", "1")
-		if imageParameterSupported(input.ImageCapability, "response_format") {
-			writeField(writer, "response_format", "b64_json")
+		if responseFormat := configuredImageResponseFormat(input.ImageCapability); responseFormat != "" {
+			writeField(writer, "response_format", responseFormat)
 		}
 		if imageParameterSupported(input.ImageCapability, "output_format") {
 			writeField(writer, "output_format", "png")
@@ -92,8 +95,8 @@ func runImageTask(ctx context.Context, input canvasGenerationInput) (map[string]
 			"prompt": withSystemPrompt(input.Config, input.Prompt),
 			"n":      1,
 		}
-		if imageParameterSupported(input.ImageCapability, "response_format") {
-			body["response_format"] = "b64_json"
+		if responseFormat := configuredImageResponseFormat(input.ImageCapability); responseFormat != "" {
+			body["response_format"] = responseFormat
 		}
 		if imageParameterSupported(input.ImageCapability, "output_format") {
 			body["output_format"] = "png"
@@ -170,6 +173,7 @@ func runGeminiImageTask(ctx context.Context, input canvasGenerationInput) (map[s
 		GenerationConfig: geminiImageGenerationConfig{
 			ResponseModalities: []string{"TEXT", "IMAGE"},
 			ImageConfig:        geminiImageConfigFor(input.Config),
+			ThinkingConfig:     geminiThinkingConfigFor(input.Config),
 		},
 	}
 	if systemPrompt := strings.TrimSpace(input.Config.SystemPrompt); systemPrompt != "" {
@@ -193,18 +197,49 @@ func geminiImageConfigFor(config providerConfig) *geminiImageConfig {
 	if size != "" && size != "auto" && strings.Count(size, ":") == 1 {
 		imageConfig.AspectRatio = size
 	}
-	switch strings.ToLower(strings.TrimSpace(config.Quality)) {
-	case "low", "1k":
+	res := strings.ToLower(strings.TrimSpace(config.ImageResolution))
+	if res == "" || res == "auto" {
+		res = strings.ToLower(strings.TrimSpace(config.Quality))
+	}
+	switch res {
+	case "1k", "low":
 		imageConfig.ImageSize = "1K"
-	case "medium", "2k":
+	case "2k", "medium":
 		imageConfig.ImageSize = "2K"
-	case "high", "4k":
+	case "4k", "high":
 		imageConfig.ImageSize = "4K"
 	}
 	if imageConfig.AspectRatio == "" && imageConfig.ImageSize == "" {
 		return nil
 	}
 	return imageConfig
+}
+
+func geminiThinkingConfigFor(config providerConfig) *geminiThinkingConfig {
+	if config.ImageParameters == nil {
+		return nil
+	}
+	var level string
+	if raw, ok := config.ImageParameters["thinkingLevel"]; ok && strings.TrimSpace(fmt.Sprint(raw)) != "" {
+		level = fmt.Sprint(raw)
+	} else if raw, ok := config.ImageParameters["thinking_level"]; ok && strings.TrimSpace(fmt.Sprint(raw)) != "" {
+		level = fmt.Sprint(raw)
+	}
+	if level == "" {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "low":
+		return &geminiThinkingConfig{ThinkingLevel: "LOW"}
+	case "medium", "med":
+		return &geminiThinkingConfig{ThinkingLevel: "MEDIUM"}
+	case "minimal", "min":
+		return &geminiThinkingConfig{ThinkingLevel: "MINIMAL"}
+	case "high":
+		return &geminiThinkingConfig{ThinkingLevel: "HIGH"}
+	default:
+		return nil
+	}
 }
 
 func geminiImageBytes(media providerMedia) ([]byte, string, error) {
@@ -303,10 +338,10 @@ func grokImageRequestBody(input canvasGenerationInput) (grokImageRequest, string
 		Model:          input.Config.Model,
 		Prompt:         withSystemPrompt(input.Config, input.Prompt),
 		N:              1,
-		ResponseFormat: "url",
+		ResponseFormat: grokImageResponseFormat(input.ImageCapability),
 		// Grok 图片协议用 aspect_ratio 表达画布比例；同时发送 size 会被上游按 OpenAI 枚举校验并拒绝。
 		AspectRatio: normalizeGrokImageAspectRatio(input.Config.Size),
-		Resolution:  normalizeGrokImageResolution(input.Config.Quality),
+		Resolution:  normalizeGrokImageResolution(firstNonEmpty(input.Config.ImageResolution, input.Config.Quality)),
 	}
 	if len(input.ReferenceImages) == 0 {
 		return body, "/images/generations", nil
@@ -320,6 +355,16 @@ func grokImageRequestBody(input canvasGenerationInput) (grokImageRequest, string
 	}
 	body.Image = &grokImageInput{URL: imageURL}
 	return body, "/images/edits", nil
+}
+
+func grokImageResponseFormat(profile *ImageCapabilityConfig) string {
+	if profile == nil {
+		return "b64_json"
+	}
+	if !profile.ResponseFormat.Supported {
+		return "url"
+	}
+	return configuredImageResponseFormat(profile)
 }
 
 // normalizeGrokImageResolution 把画布 quality（1k/2k/high…）映射为 grok2api / xAI 的 resolution。
@@ -460,7 +505,7 @@ func volcengineArkImageBody(input canvasGenerationInput) (map[string]interface{}
 		"watermark":       false,
 	}
 	if key, value := imageSizeParameter(input.ImageCapability, input.Config.Size); value != "" {
-		if key == "size" {
+		if key == "size" && input.Config.Model != seedream55Model {
 			value = normalizeVolcengineArkImageSize(value)
 		}
 		body[key] = value

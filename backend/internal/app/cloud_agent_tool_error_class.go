@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+
+	mcpintegration "yingce/backend/internal/integrations/mcp"
 )
 
 // 工具调用失败的稳定归类（handoff 工作项 B 的第一步：只加分类，不改执行行为）。
@@ -23,15 +25,16 @@ const (
 	cloudAgentToolErrorPermission         = "permission_violation"
 	cloudAgentToolErrorUpstream           = "upstream_failure"
 	cloudAgentToolErrorAdmission          = "admission_failure"
+	cloudAgentToolErrorApprovalDeferred   = "approval_deferred"
+	cloudAgentToolErrorExternalUncertain  = "external_result_uncertain"
 	cloudAgentToolErrorUnknown            = "tool_error"
 )
 
 // cloudAgentToolErrorClass 返回 (errorClass, retryable, requiredAction)。
 //
-// requiredAction 是给模型/界面看的"下一步该做什么"，取稳定的短标识，不写自然语言：
-// fix_arguments（按 schema 改参数后重试）、reread_canvas（重读画布再试）、
-// use_advertised_tools（只使用本轮工具表里列出的工具）、ask_user（权限被拒，别自己绕）、
-// report_to_user（上游故障，告诉用户）。
+// requiredAction 是给模型/界面看的"下一步该做什么"，取稳定的短标识：
+// fix_arguments（按 schema 改参数后重试）、reread_canvas（重读画布再试）、retry（临时故障自动重试）、
+// use_advertised_tools（只使用本轮工具表里列出的工具）、ask_user（权限被拒，别自己绕）、report_to_user（上游故障，告诉用户）。
 func cloudAgentToolErrorClass(req CloudAgentRequest, call cloudAgentCall, err error, allowed bool) (string, bool, string) {
 	if err == nil {
 		return "", true, ""
@@ -48,6 +51,10 @@ func cloudAgentToolErrorClass(req CloudAgentRequest, call cloudAgentCall, err er
 			return cloudAgentToolErrorInvalidModelOutput, true, "use_advertised_tools"
 		}
 		return cloudAgentToolErrorPermission, false, "ask_user"
+	}
+	var uncertainMCP *mcpintegration.UncertainExecutionError
+	if errors.As(err, &uncertainMCP) {
+		return cloudAgentToolErrorExternalUncertain, false, "verify_external_state"
 	}
 	// 过期快照在上游是结构化字段错误（Field/Issue），先于通用参数错误判定。
 	var fieldErr *cloudAgentFieldArgumentError
@@ -116,6 +123,10 @@ func cloudAgentToolErrorLabel(class string) string {
 		return "上游故障"
 	case cloudAgentToolErrorAdmission:
 		return "媒体生成准入失败"
+	case cloudAgentToolErrorApprovalDeferred:
+		return "审批暂停未执行"
+	case cloudAgentToolErrorExternalUncertain:
+		return "外部操作结果待核对"
 	default:
 		return "工具执行失败"
 	}

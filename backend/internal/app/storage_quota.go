@@ -1,31 +1,21 @@
 package app
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
-	"infinite-canvas/backend/internal/model"
-	"infinite-canvas/backend/internal/repository"
+	"yingce/backend/internal/canvas"
+	"yingce/backend/internal/kernel"
+	"yingce/backend/internal/model"
+	"yingce/backend/internal/repository"
 )
 
-type AccountFileStorageUsage struct {
-	UsedBytes  int64 `json:"usedBytes"`
-	TotalBytes int64 `json:"totalBytes"`
-}
-
-func (s *Service) AccountFileStorageUsage(userID string) (*AccountFileStorageUsage, error) {
-	policy, err := s.RuntimePolicy()
-	if err != nil {
-		return nil, err
-	}
-	usedBytes, err := s.repo.UserStoredFileBytes(userID)
-	if err != nil {
-		return nil, err
-	}
-	return &AccountFileStorageUsage{
-		UsedBytes:  usedBytes,
-		TotalBytes: gigabytes(policy.Resource.StoredFileGB),
-	}, nil
+func agentStorageCapacityError(err error) bool {
+	var appErr *kernel.AppError
+	return errors.As(err, &appErr) && appErr.Reason == kernel.ReasonAgentHistoryCapacityExceeded
 }
 
 func structuredBytes(usage repository.UserStorageUsage) int64 {
@@ -112,9 +102,9 @@ func createTaskWithStorageQuotaRepository(repo *repository.Repository, task *mod
 		return err
 	}
 	if billingOrder != nil {
-		return repo.CreateTaskWithCreditReservation(task, billingOrder, policy.Task.ActiveTaskLimit)
+		return repo.CreateTaskWithCreditReservation(task, billingOrder, policy.Task.ActiveTaskLimit, policy.Task.AgentMaxRunsPerUser)
 	}
-	return repo.CreateTaskWithActiveLimit(task, policy.Task.ActiveTaskLimit)
+	return repo.CreateTaskWithActiveLimit(task, policy.Task.ActiveTaskLimit, policy.Task.AgentMaxRunsPerUser)
 }
 
 // 任务完成会同时扩张任务历史和画布操作数据，必须在同一临界区核算并原子写入。
@@ -129,6 +119,18 @@ func (s *Service) saveTaskCompletionWithinStorageQuota(task *model.Task, resultJ
 	usage, err := s.repo.UserStorageUsage(task.UserID)
 	if err != nil {
 		return err
+	}
+	var register func(*repository.Repository) error
+	if _, team := model.TeamIDFromContentKey(task.UserID); team && task.Type == "canvas_text" {
+		asset, encoded, err := s.workspaceTextResultAsset(task, resultJSON)
+		if err != nil {
+			return err
+		}
+		if err := validateStructuredStorageQuotaWithPolicy(usage, "asset", true, int64(len(asset.PayloadJSON)), policy.Resource); err != nil {
+			return err
+		}
+		register = func(repo *repository.Repository) error { return repo.UpsertAsset(&asset) }
+		resultJSON = encoded
 	}
 	publicInputJSON := publicTaskInputJSON(task.InputJSON)
 	taskDelta := int64(len(resultJSON) + len(publicInputJSON) - len(task.ResultJSON) - len(task.InputJSON))
@@ -156,11 +158,31 @@ func (s *Service) saveTaskCompletionWithinStorageQuota(task *model.Task, resultJ
 	completed.ResultJSON = string(resultJSON)
 	completed.InputJSON = publicInputJSON
 	completed.CompletedAt = ptr(time.Now())
-	var register func(*repository.Repository) error
-	if task.MediaRecoveryJSON != "" {
+	visualImage := strings.Contains(task.InputJSON, "project_asset_image")
+	if register == nil && (task.MediaRecoveryJSON != "" || visualImage) {
 		completed.MediaStage = "completed"
 		register = func(repo *repository.Repository) error {
 			writer := &Service{repo: repo, dataDir: s.dataDir}
+			if visualImage {
+				var result map[string]interface{}
+				if err := json.Unmarshal(resultJSON, &result); err != nil {
+					return err
+				}
+				if _, err := writer.finalizeProjectAssetImageTask(*task, result); err != nil {
+					return err
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					return err
+				}
+				if err := validateTaskDataGrowthQuotaWithPolicy(usage, taskDelta+int64(len(encoded)-len(resultJSON)), policy.Resource); err != nil {
+					return err
+				}
+				completed.ResultJSON = string(encoded)
+			}
+			if task.MediaRecoveryJSON == "" {
+				return nil
+			}
 			if err := writer.RegisterTaskOutputFromTask(completed); err != nil {
 				return err
 			}
@@ -172,4 +194,36 @@ func (s *Service) saveTaskCompletionWithinStorageQuota(task *model.Task, resultJ
 	}
 	*task = completed
 	return nil
+}
+
+func (s *Service) workspaceTextResultAsset(task *model.Task, resultJSON []byte) (model.Asset, []byte, error) {
+	var result map[string]json.RawMessage
+	if err := json.Unmarshal(resultJSON, &result); err != nil {
+		return model.Asset{}, nil, err
+	}
+	var text string
+	if err := json.Unmarshal(result["text"], &text); err != nil || strings.TrimSpace(text) == "" {
+		return model.Asset{}, nil, errors.New("生成结果缺少文本")
+	}
+	actor, err := s.taskModelActor(task)
+	if err != nil {
+		return model.Asset{}, nil, err
+	}
+	assetID := generationMediaAssetID(task.ID, 0)
+	now := time.Now().UTC()
+	raw, err := json.Marshal(map[string]any{"id": assetID, "kind": "text", "title": generationMediaAssetTitle(*task, "text", 0, 1), "tags": []string{}, "coverUrl": "", "data": map[string]string{"content": text}, "metadata": map[string]string{"source": "generation-task", "taskId": task.ID}, "createdAt": now, "updatedAt": now})
+	if err != nil {
+		return model.Asset{}, nil, err
+	}
+	asset, err := canvas.AssetFromJSON(task.UserID, raw)
+	if err != nil {
+		return model.Asset{}, nil, err
+	}
+	asset.CreatedBy = actor
+	result["assetId"], err = json.Marshal(assetID)
+	if err != nil {
+		return model.Asset{}, nil, err
+	}
+	encoded, err := json.Marshal(result)
+	return asset, encoded, err
 }
